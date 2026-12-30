@@ -10,6 +10,24 @@ GIC-400 and watchdog come from the Pi 5's code.
 | Serial console | GPIO 14 (TX, pin 8) and 15 (RX, pin 10), ground on pin 6; 3.3 V, 115200 8N1. `dtoverlay=disable-bt` puts the PL011 there |
 | CPU | 4 × Cortex-A72 r0p3, ARMv8.0: no 16 KiB pages, no LSE, no LRCPC, no PAN, no crypto. The firmware starts the image at EL2 |
 
+## The EL2 stub
+
+`boot/pi4_el2.S` and `pi4_el2.c` are the start of what Apple's kernel will run under: exception vectors, the CPU's
+EL2 settings, the GIC-400 as the Pi 5's stub sets it, the local prescaler for 24 MHz, and answers to HVC and SMC
+(PSCI version and features, SYSTEM_RESET through the watchdog, SYSTEM_OFF, Malum's breadcrumb). Apple's kernel can't
+run on the A72 before the shadow MMU exists, so for now the stub starts a test at EL1 (`boot/pi4_el1_test.*`): HVC
+calls, ten interrupts of the virtual timer through the GIC-400, the counter's rate against the chip's 1 MHz system
+timer, and a restart through PSCI SYSTEM_RESET.
+
+```bash
+python3 boards/experimental/raspberry-pi-4/boot/build_pi4_el2.py --qemu
+```
+
+builds `build/work/raspberry-pi-4/pi4_el2.img`; `config/tryboot.txt` starts it from `malum/` as below. On the 8 GB
+board (2026-12-31) the test passed: 10 of 10 interrupts, the counter at 24.00 MHz (2,400,367 ticks in 100,015 µs),
+and SYSTEM_RESET brought the board back into its normal system. `CNTFRQ_EL0` still says 54 MHz: only EL3 can set it,
+which the firmware's armstub doesn't.
+
 ## The EL2 probe
 
 `boot/pi4_probe.c` runs where the EL2 stub will run and prints what that stub relies on: the exception level, the CPU,
@@ -24,11 +42,12 @@ python3 boards/experimental/raspberry-pi-4/boot/build_pi4_probe.py --qemu
 builds `build/work/raspberry-pi-4/pi4_probe.img` for the board and runs a variant without the watchdog on QEMU's
 `raspi4b` (QEMU's watchdog resets at once).
 
-On the board it starts once through `tryboot`, so the next start is the normal system again:
+On the board an image starts once through `tryboot`, so the next start is the normal system again. `tryboot.txt`
+names `pi4_el2.img`; for the probe, change its `kernel=` line to `malum/pi4_probe.img`.
 
 ```bash
 sudo mkdir -p /boot/firmware/malum
-sudo cp pi4_probe.img /boot/firmware/malum/
+sudo cp pi4_el2.img /boot/firmware/malum/
 sudo cp boards/experimental/raspberry-pi-4/config/tryboot.txt /boot/firmware/tryboot.txt
 sudo reboot '0 tryboot'
 ```

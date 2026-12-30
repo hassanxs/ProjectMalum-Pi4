@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Builds the Raspberry Pi 4's EL2 stub with its EL1 test and, with --qemu, runs it on QEMU's raspi4b.
+
+The image is build/work/raspberry-pi-4/pi4_el2.img. On the board it goes into malum/ on the boot partition, started
+once through tryboot (README.md in the folder above). It holds none of Apple's files.
+"""
+import argparse
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3]
+OUT = ROOT / "build/work/raspberry-pi-4"
+SOURCES = ["pi4_el2.S", "pi4_el2.c", "pi4_el1_test.S", "pi4_el1_test.c"]
+CFLAGS = ["-ffreestanding", "-nostdlib", "-nostartfiles", "-mgeneral-regs-only", "-mcpu=cortex-a72+nocrypto",
+          "-O2", "-fno-pie", "-no-pie", "-fno-stack-protector", "-Wall", "-Wextra", "-Werror",
+          "-Wl,--build-id=none", "-Wl,--no-warn-rwx-segments"]
+
+
+def build(for_qemu: bool = False) -> Path:
+    """The board's image, or with for_qemu one that never starts the watchdog (QEMU's resets at once)."""
+    cc = shutil.which("aarch64-linux-gnu-gcc")
+    if not cc:
+        sys.exit("aarch64-linux-gnu-gcc is missing: apt install gcc-aarch64-linux-gnu")
+    OUT.mkdir(parents=True, exist_ok=True)
+    name = "pi4_el2_qemu" if for_qemu else "pi4_el2"
+    elf, img = OUT / f"{name}.elf", OUT / f"{name}.img"
+    defines = ["-DPI4_EL2_QEMU"] if for_qemu else []
+    subprocess.run([cc, *CFLAGS, *defines, "-T", str(HERE / "pi4_el2.ld"), "-o", str(elf),
+                    *(str(HERE / s) for s in SOURCES)], check=True)
+    subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", str(elf), str(img)], check=True)
+    print(f"{img} ({img.stat().st_size} bytes)")
+    return img
+
+
+def qemu(img: Path, seconds: int) -> int:
+    cmd = ["qemu-system-aarch64", "-M", "raspi4b", "-kernel", str(img), "-serial", "stdio",
+           "-display", "none", "-monitor", "none"]
+    try:
+        return subprocess.run(cmd, timeout=seconds).returncode
+    except subprocess.TimeoutExpired:
+        return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--qemu", action="store_true", help="run the QEMU build on raspi4b afterwards")
+    ap.add_argument("--seconds", type=int, default=6, help="how long QEMU runs (default 6)")
+    args = ap.parse_args()
+    build()
+    return qemu(build(for_qemu=True), args.seconds) if args.qemu else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
