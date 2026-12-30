@@ -41,6 +41,9 @@
 #define GUEST_ENTRY_PA 0x40000000ULL /* the EL1 test now, Apple's kernel later */
 #define MALUM_HVC_PT_ATOMIC 0x77770010ULL /* an atomic on a page table (shadow_mmu_lse_hvc) */
 #define MALUM_HVC_REFETCH   0x77770001ULL /* EL0_UNHANDLED; the shim's lookup reports too */
+/* The Pi 4 stub's own: the shadow MMU's counters, for tests. x1 = roots built, x2 = evictions, x3 = root loads,
+ * x4 = peak shadow pool use in bytes, x5 = faults the shadow MMU counted. */
+#define PI4_HVC_SHADOW_STATS 0x77770021ULL
 
 #define PSCI_VERSION       0x84000000ULL
 #define PSCI_CPU_ON        0xc4000003ULL
@@ -173,7 +176,17 @@ void el2_handle_irq(TrapFrame *tf) {
 
 static void handle_call(TrapFrame *tf) {
     const uint64_t fid = tf->x[0];
+    /* A guest that still makes calls is alive: a test start's watchdog gets its 15 s again. */
+    watchdog_set(15u << 16);
     switch (fid) {
+    case PI4_HVC_SHADOW_STATS:
+        tf->x[0] = 0ULL;
+        tf->x[1] = pi4_stats.roots_built;
+        tf->x[2] = pi4_stats.evictions;
+        tf->x[3] = pi4_stats.root_loads;
+        tf->x[4] = pi4_stats.shadow_bytes;
+        tf->x[5] = pi4_stats.cpu[0].faults;
+        break;
     case PSCI_VERSION:
         tf->x[0] = 0x00010001ULL; /* 1.1 */
         break;

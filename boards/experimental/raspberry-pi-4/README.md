@@ -39,13 +39,27 @@ write-protects the guest's tables in stage 2 so each change to them reaches the 
 kernel's (47 bits, three levels) turn the MMU on, reads through 16 KiB pages, a 32 MiB block and a TTBR1 page, a
 changed live entry, and a translation fault for a removed page. On the 8 GB board (2026-12-31) all 12 checks pass.
 
-Two things differ from the Pi 3:
+The test then loads it:
+
+| | Checks | On the 8 GB board |
+|---|---|---|
+| EL0 | code runs at EL0 from a user page, reads and writes a user page, faults on a kernel-only page, returns by SVC | permission fault `0x9200000F` as expected |
+| 300 address spaces | each its own page, 8-bit ASIDs reused with `TLBI ASIDE1IS`, three passes in different orders; more spaces than the 256 root slots | 477 shadows built, 221 evicted; 19 ms a pass |
+| Two big address spaces | 1,400 tables each, about 22,400 shadow pages (87.5 MiB) each; together more than the 160 MiB pool | each evicts the other and comes back right; 52-64 ms to build one |
+
+All 26 checks pass on QEMU and on the board (2026-12-31). The stub refills the watchdog on each HVC and answers HVC
+`0x77770021` with the shadow MMU's counters.
+
+Three things differ from the Pi 3:
 
 - The Pi 3 kept everything in its one GiB and masked the stage-2 index to 9 bits; here the guest's tables may lie
   anywhere below `0xFC000000`.
 - For a stage-2 permission fault on an ordinary access the A72 leaves `HPFAR_EL2` stale (the architecture allows
   that; QEMU fills it in). The first run on the board looped on the guest's first store to a page table. The stub
   now finds the address with `AT S1E1R` on `FAR_EL2` (`s2_fault_hpfar()` in `pi4_el2.c`).
+- A TTBR write points the CPU at an empty root while the new shadow is built. The shadow MMU never frees the tables
+  the CPU holds, so switching straight from one big address space to another that didn't fit beside it stopped
+  with "OUT OF SHADOW PT POOL" (found by the load test, in QEMU and the same on the board).
 
 Pumila's notes say some of its page-table debugging was done with GPL sources open, and upstream asked for such
 parts to be rewritten before a merge. This file stays in the fork until that is settled.

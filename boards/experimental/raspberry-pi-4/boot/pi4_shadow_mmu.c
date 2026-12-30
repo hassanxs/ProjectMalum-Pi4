@@ -94,6 +94,12 @@ static uint32_t g_root_count = 0;
 static uint32_t g_root_clock = 0;
 static uint32_t g_busy_slot = MAX_SHADOW_ROOTS; /* the root whose shadow is being changed */
 static uint64_t g_pool_next = SHADOW_POOL_PA + 0x1000ULL; /* page 0 is never used: 0 means "none" in L3Mirror */
+/* Pool page 0 doubles as an empty L0 (Pi 4 change). A TTBR write points the CPU at it while the new address space's
+ * shadow is built: evict_root() never frees the tables the CPU still holds, so without this, switching straight from
+ * one big address space to another that doesn't fit beside it stopped with "OUT OF SHADOW PT POOL" (found by the
+ * Pi 4's load test). Nothing runs at EL1 meanwhile, and the TLB is flushed before freed pages are used again. */
+#define NULL_ROOT_PA SHADOW_POOL_PA
+
 static uint64_t g_free_head = 0;   /* freed shadow pages, linked through their first word */
 static int g_free_needs_tlbi = 0;  /* a freed page or a removed block may still be in the TLB */
 
@@ -623,6 +629,7 @@ void shadow_mmu_init(void) {
     /* 1. Zero PT metadata, pool info and mirrors. */
     volatile uint64_t *meta = (volatile uint64_t *)PT_META_PA;
     for (uint64_t i = 0; i < (L3_MIRRORS_END - PT_META_PA) / 8u; ++i) meta[i] = 0ULL;
+    zero_4k(NULL_ROOT_PA);
 
     /* 2. EL2's own 1:1 map: RAM below 4 GiB cacheable in 2 MiB blocks, the peripherals as device, 4..8 GiB cacheable
      * in 1 GiB blocks. */
@@ -791,6 +798,16 @@ void shadow_mmu_debug_walk_user(uint64_t va) {
     }
 }
 
+static void park_hw_root(int ttbr1) {
+    if (ttbr1) {
+        current_space.shadow_ttbr1 = NULL_ROOT_PA;
+        __asm__ volatile("msr ttbr1_el1, %0\nisb" :: "r"(NULL_ROOT_PA) : "memory");
+    } else {
+        current_space.shadow_ttbr0 = NULL_ROOT_PA;
+        __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(NULL_ROOT_PA) : "memory");
+    }
+}
+
 static int handle_sysreg_locked(TrapFrame *tf, uint32_t iss) {
     uint32_t is_read = iss & 1u;
     uint32_t rt = (iss >> 5) & 31u;
@@ -839,6 +856,7 @@ static int handle_sysreg_locked(TrapFrame *tf, uint32_t iss) {
         if (crn == 2u && crm == 0u && op2 == 0u) {
             current_space.guest_ttbr0 = val;
             if (current_space.guest_sctlr & 1ULL) {
+                park_hw_root(0);
                 current_space.shadow_ttbr0 = shadow_root_for_guest(val, 0u);
                 __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(current_space.shadow_ttbr0) : "memory");
             }
@@ -849,6 +867,7 @@ static int handle_sysreg_locked(TrapFrame *tf, uint32_t iss) {
         if (crn == 2u && crm == 0u && op2 == 1u) {
             current_space.guest_ttbr1 = val;
             if (current_space.guest_sctlr & 1ULL) {
+                park_hw_root(1);
                 current_space.shadow_ttbr1 = shadow_root_for_guest(val, 1u);
                 __asm__ volatile("msr ttbr1_el1, %0\nisb" :: "r"(current_space.shadow_ttbr1) : "memory");
             }

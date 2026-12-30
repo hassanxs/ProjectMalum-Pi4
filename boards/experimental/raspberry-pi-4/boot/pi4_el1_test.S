@@ -78,7 +78,9 @@ el1_vectors:
     b    el1_bad
     .balign 128
     b    el1_bad
-    .rept 8
+    .balign 128
+    b    el0_trap               /* lower EL, AArch64: sync (SVC, or a fault at EL0) */
+    .rept 7
     .balign 128
     b    el1_bad
     .endr
@@ -107,3 +109,56 @@ el1_bad:
     bl   el1_test_bad
 4:  wfe
     b    4b
+
+/* el0_call(entry, arg): runs entry at EL0 with x0 = arg, IRQs masked, until it makes an SVC or takes a synchronous
+ * exception. Returns the EL0 x0 in x0 and ESR_EL1 in x1. The EL0 code uses no stack. */
+.global el0_call
+el0_call:
+    stp  x29, x30, [sp, #-96]!
+    stp  x19, x20, [sp, #16]
+    stp  x21, x22, [sp, #32]
+    stp  x23, x24, [sp, #48]
+    stp  x25, x26, [sp, #64]
+    stp  x27, x28, [sp, #80]
+    mov  x9, sp
+    adrp x10, el0_saved_sp
+    str  x9, [x10, :lo12:el0_saved_sp]
+    msr  elr_el1, x0
+    mov  x9, #0x3c0             /* EL0t, DAIF masked */
+    msr  spsr_el1, x9
+    msr  sp_el0, xzr
+    mov  x0, x1
+    isb
+    eret
+
+el0_trap:
+    mrs  x1, esr_el1
+    adrp x10, el0_saved_sp
+    ldr  x9, [x10, :lo12:el0_saved_sp]
+    mov  sp, x9
+    ldp  x19, x20, [sp, #16]
+    ldp  x21, x22, [sp, #32]
+    ldp  x23, x24, [sp, #48]
+    ldp  x25, x26, [sp, #64]
+    ldp  x27, x28, [sp, #80]
+    ldp  x29, x30, [sp], #96
+    ret
+
+.section .bss
+.balign 8
+el0_saved_sp: .quad 0
+
+/* Copied into a user page by the test: position independent, no stack. */
+.section .rodata
+.balign 4
+.global el0_code_start, el0_code_probe, el0_code_end
+el0_code_start:                 /* x0 = user data: increment its first word, return the new value */
+    ldr  x1, [x0]
+    add  x1, x1, #1
+    str  x1, [x0]
+    mov  x0, x1
+    svc  #0
+el0_code_probe:                 /* x0 = any address: read it (a kernel-only one must fault) */
+    ldr  x0, [x0]
+    svc  #0
+el0_code_end:

@@ -8,7 +8,10 @@
  *      test builds 16 KiB tables like the kernel's (47-bit, three levels), turns the MMU on through the trapped
  *      registers, reads through 16 KiB pages and a 32 MiB block, maps a TTBR1 page, changes a live page-table entry
  *      (stage 2 write-protects it, EL2 copies the change), and takes a translation fault for a removed page.
- *   4. PSCI SYSTEM_RESET through the stub restarts the board. */
+ *   4. Load on the shadow MMU: code at EL0 with user pages and a kernel-only page; 300 address spaces under 8-bit
+ *      ASIDs, more than its 256 root slots; two address spaces of about 22,400 shadow pages each, more together than
+ *      its 40,960-page pool, so each evicts the other.
+ *   5. PSCI SYSTEM_RESET through the stub restarts the board. */
 #include <stdint.h>
 
 #define PI4_UART_BASE   0xFE201000UL
@@ -192,7 +195,8 @@ static void test_16k(void) {
     }
     /* Identity: this code and its data (0x40000000..0x42000000), and the peripherals (0xFE000000..0x100000000). */
     ttbr0_l1[L1_IDX(0)] = (uint64_t)(uintptr_t)ttbr0_l2_low | D_TABLE;
-    ttbr0_l2_low[L2_IDX(0x40000000ULL)] = 0x40000000ULL | D_NORMAL | D_BLOCK;
+    for (uint64_t pa = 0x40000000ULL; pa < 0x50000000ULL; pa += BLOCK_32M) /* the test and its tables */
+        ttbr0_l2_low[L2_IDX(pa)] = pa | D_NORMAL | D_BLOCK;
     ttbr0_l2_low[L2_IDX(0xFE000000ULL)] = 0xFE000000ULL | D_DEVICE | D_XN | D_BLOCK;
     /* TEST_VA: page 0 -> page_a, page 1 -> page_b, read-only would also work; plain read/write here. */
     ttbr0_l1[L1_IDX(TEST_VA)] = (uint64_t)(uintptr_t)ttbr0_l2_test | D_TABLE;
@@ -256,8 +260,232 @@ static void test_16k(void) {
     puts_("\n");
     g_expect_fault = 0;
 
-    /* Back to MMU off for the reset call; the stub doesn't care, but leave things as found. */
-    __asm__ volatile("msr sctlr_el1, %0\nisb" ::"r"(0x30d00800ULL));
+}
+
+/* ---- 4: load ---------------------------------------------------------------------------------------------------- */
+
+typedef struct {
+    uint64_t roots_built, evictions, root_loads, pool_bytes, faults;
+} ShadowStats;
+
+static ShadowStats shadow_stats(void) {
+    register uint64_t x0 __asm__("x0") = 0x77770021ULL;
+    register uint64_t x1 __asm__("x1"), x2 __asm__("x2"), x3 __asm__("x3"), x4 __asm__("x4"), x5 __asm__("x5");
+    __asm__ volatile("hvc #0" : "+r"(x0), "=r"(x1), "=r"(x2), "=r"(x3), "=r"(x4), "=r"(x5) : : "memory");
+    return (ShadowStats){x1, x2, x3, x4, x5};
+}
+
+static void print_stats(const char *when) {
+    const ShadowStats st = shadow_stats();
+    puts_("[PI4-EL1]        ");
+    puts_(when);
+    puts_(": roots built ");
+    dec(st.roots_built);
+    puts_(", evicted ");
+    dec(st.evictions);
+    puts_(", loads ");
+    dec(st.root_loads);
+    puts_(", pool peak ");
+    dec(st.pool_bytes >> 20);
+    puts_(" MiB, faults ");
+    dec(st.faults);
+    puts_("\n");
+}
+
+/* Tables and pages for the load tests: 16 KiB each, zeroed, inside the identity map (0x42000000..0x50000000). */
+static uint64_t g_bump = 0x42000000ULL;
+
+static uint64_t *alloc_16k(void) {
+    if (g_bump + PAGE_16K > 0x50000000ULL) {
+        puts_("[PI4-EL1] out of test memory\n");
+        for (;;) __asm__ volatile("wfe");
+    }
+    uint64_t *p = (uint64_t *)g_bump;
+    g_bump += PAGE_16K;
+    for (uint32_t i = 0; i < 2048; ++i) p[i] = 0;
+    return p;
+}
+
+static uint32_t us_now(void) { return rd32(PI4_SYSTIMER_LO); }
+
+#define D_NG     (1ULL << 11)
+#define AP_EL0RW (1ULL << 6)
+#define AP_EL0RO (3ULL << 6)
+#define D_PXN    (1ULL << 53)
+
+extern uint64_t el0_call(uint64_t entry, uint64_t arg); /* returns x0; ESR in x1 (read below) */
+extern const uint8_t el0_code_start[], el0_code_probe[], el0_code_end[];
+
+static uint64_t el0_run(uint64_t entry, uint64_t arg, uint64_t *esr) {
+    register uint64_t x0 __asm__("x0") = entry;
+    register uint64_t x1 __asm__("x1") = arg;
+    __asm__ volatile("bl el0_call"
+                     : "+r"(x0), "+r"(x1)
+                     :
+                     : "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16",
+                       "x17", "x18", "x30", "memory", "cc");
+    *esr = x1;
+    return x0;
+}
+
+#define USER_CODE_VA (TEST_VA + 4 * PAGE_16K)
+#define USER_DATA_VA (TEST_VA + 5 * PAGE_16K)
+
+static void test_el0(void) {
+    puts_("[PI4-EL1] EL0 and user pages\n");
+    uint64_t *code = alloc_16k(), *data = alloc_16k();
+    const uint64_t len = (uint64_t)(el0_code_end - el0_code_start);
+    for (uint64_t i = 0; i < len; ++i) ((volatile uint8_t *)code)[i] = el0_code_start[i];
+    for (uint64_t a = (uint64_t)code; a < (uint64_t)code + len; a += 64) __asm__ volatile("dc cvau, %0" ::"r"(a));
+    __asm__ volatile("dsb ish\nic iallu\ndsb ish\nisb" ::: "memory");
+    data[0] = 41;
+    /* Two new entries in a live table: each store traps to EL2. */
+    ttbr0_l3_test[L3_IDX(USER_CODE_VA)] = (uint64_t)(uintptr_t)code | D_NORMAL | D_NG | AP_EL0RO | D_PXN | D_PAGE;
+    ttbr0_l3_test[L3_IDX(USER_DATA_VA)] = (uint64_t)(uintptr_t)data | D_NORMAL | D_NG | AP_EL0RW | D_XN | D_PAGE;
+    __asm__ volatile("dsb ish\nisb" ::: "memory");
+
+    uint64_t esr = 0;
+    const uint64_t r = el0_run(USER_CODE_VA, USER_DATA_VA, &esr);
+    check("EL0 code ran from a user page and returned by SVC", (esr >> 26) == 0x15);
+    check("EL0 read and wrote a user page (41 -> 42)", r == 42 && data[0] == 42);
+    (void)el0_run(USER_CODE_VA + (uint64_t)(el0_code_probe - el0_code_start), TEST_VA + PAGE_16K * 0 + 8, &esr);
+    const uint64_t dfsc = esr & 0x3f;
+    check("EL0 read of a kernel-only page faults (permission fault)", (esr >> 26) == 0x24 && (dfsc & 0x3c) == 0x0c);
+    puts_("[PI4-EL1]        EL0 fault ESR = ");
+    hex(esr);
+    puts_("\n");
+}
+
+/* Address spaces: TTBR0 roots with their own ASID. ASIDs are 8 bits (TCR_EL1.AS = 0) and reused as an OS would:
+ * before an ASID goes to another root, TLBI ASIDE1IS drops what the TLB holds for it. */
+#define SMALL_ROOTS 300u
+#define SMALL_VA    0x0000003000000000ULL /* L1 index 3 */
+#define ASIDS       250u
+static uint64_t *g_small_l1[SMALL_ROOTS];
+static uint64_t *g_small_data[SMALL_ROOTS];
+static uint32_t g_asid_owner[ASIDS + 1];
+
+static void load_ttbr0(uint64_t *l1, uint32_t owner) {
+    const uint32_t asid = 1u + owner % ASIDS;
+    if (g_asid_owner[asid] != owner + 1u) {
+        __asm__ volatile("dsb ishst\ntlbi aside1is, %0\ndsb ish" ::"r"((uint64_t)asid << 48) : "memory");
+        g_asid_owner[asid] = owner + 1u;
+    }
+    __asm__ volatile("msr ttbr0_el1, %0\nisb" ::"r"(((uint64_t)asid << 48) | (uint64_t)(uintptr_t)l1) : "memory");
+}
+
+static uint32_t check_small(uint32_t i) {
+    load_ttbr0(g_small_l1[i], i);
+    const uint64_t want = 0x5100000000000000ULL | i;
+    return rd64(SMALL_VA + 0x18) == want && rd64(SMALL_VA + 0x3ff8) == ~want;
+}
+
+static void test_many_roots(void) {
+    puts_("[PI4-EL1] ");
+    dec(SMALL_ROOTS);
+    puts_(" address spaces, ");
+    dec(ASIDS);
+    puts_(" ASIDs\n");
+    for (uint32_t i = 0; i < SMALL_ROOTS; ++i) {
+        uint64_t *l1 = alloc_16k(), *l2 = alloc_16k(), *l3 = alloc_16k(), *page = alloc_16k();
+        page[3] = 0x5100000000000000ULL | i;
+        page[2047] = ~page[3];
+        l1[L1_IDX(0)] = (uint64_t)(uintptr_t)ttbr0_l2_low | D_TABLE; /* the same identity L2 in every space */
+        l1[L1_IDX(SMALL_VA)] = (uint64_t)(uintptr_t)l2 | D_TABLE;
+        l2[L2_IDX(SMALL_VA)] = (uint64_t)(uintptr_t)l3 | D_TABLE;
+        l3[L3_IDX(SMALL_VA)] = (uint64_t)(uintptr_t)page | D_NORMAL | D_NG | D_XN | D_PAGE;
+        g_small_l1[i] = l1;
+        g_small_data[i] = page;
+    }
+    __asm__ volatile("dsb ish" ::: "memory");
+    uint32_t good = 0, t0 = us_now();
+    for (uint32_t i = 0; i < SMALL_ROOTS; ++i) {
+        good += check_small(i);
+        if (i % 64 == 63) hvc(0x77770003ULL, 0x5231, i, good); /* breadcrumb: also keeps the watchdog fed */
+    }
+    const uint32_t t1 = us_now();
+    check("pass 1: each of 300 spaces sees its own page", good == SMALL_ROOTS);
+    good = 0;
+    for (uint32_t i = SMALL_ROOTS; i-- > 0;) good += check_small(i);
+    check("pass 2 (reverse): each space still sees its own page", good == SMALL_ROOTS);
+    good = 0;
+    for (uint32_t k = 0; k < SMALL_ROOTS; ++k) good += check_small((k * 37u) % SMALL_ROOTS);
+    const uint32_t t2 = us_now();
+    check("pass 3 (stride 37): each space still sees its own page", good == SMALL_ROOTS);
+    puts_("[PI4-EL1]        pass 1 took ");
+    dec(t1 - t0);
+    puts_(" us, passes 2 and 3 ");
+    dec(t2 - t1);
+    puts_(" us\n");
+    print_stats("after 300 spaces");
+    load_ttbr0(ttbr0_l1, 1000u);
+}
+
+/* Two big address spaces: 1,400 L3 tables each, with an entry in every 128-entry part, so each needs sixteen 4 KiB
+ * copies per table: 22,400 pages and a few, 87.5 MiB. Both together don't fit the 160 MiB pool. */
+#define BIG_TABLES 1400u
+#define BIG_VA     0x0000002000000000ULL /* L1 index 2 */
+
+static uint64_t *build_big(uint64_t *page) {
+    uint64_t *l1 = alloc_16k(), *l2 = alloc_16k();
+    l1[L1_IDX(0)] = (uint64_t)(uintptr_t)ttbr0_l2_low | D_TABLE;
+    l1[L1_IDX(BIG_VA)] = (uint64_t)(uintptr_t)l2 | D_TABLE;
+    for (uint32_t t = 0; t < BIG_TABLES; ++t) {
+        uint64_t *l3 = alloc_16k();
+        for (uint32_t part = 0; part < 16; ++part)
+            l3[part * 128u] = (uint64_t)(uintptr_t)page | D_NORMAL | D_NG | D_XN | D_PAGE;
+        l2[t] = (uint64_t)(uintptr_t)l3 | D_TABLE;
+    }
+    __asm__ volatile("dsb ish" ::: "memory");
+    return l1;
+}
+
+static int check_big(uint64_t *l1, uint32_t owner, const uint64_t *page, uint32_t *took) {
+    const uint32_t t0 = us_now();
+    load_ttbr0(l1, owner); /* builds the shadow if it isn't there */
+    *took = us_now() - t0;
+    hvc(0x77770003ULL, 0x4231, owner, 0);
+    int ok = 1;
+    const uint32_t tables[] = {0, 1, 700, BIG_TABLES - 1};
+    for (uint32_t k = 0; k < 4; ++k)
+        for (uint32_t part = 0; part < 16; part += 5) {
+            const uint64_t va = BIG_VA + (uint64_t)tables[k] * BLOCK_32M + (uint64_t)part * 128u * PAGE_16K;
+            ok &= rd64(va + 0x20) == page[4];
+        }
+    return ok;
+}
+
+static void test_pool_eviction(void) {
+    puts_("[PI4-EL1] two address spaces bigger than the pool together\n");
+    uint64_t *page_x = alloc_16k(), *page_y = alloc_16k();
+    page_x[4] = 0x5800000000000058ULL;
+    page_y[4] = 0x5900000000000059ULL;
+    uint64_t *x = build_big(page_x), *y = build_big(page_y);
+    hvc(0x77770003ULL, 0x4230, 0, 0);
+    print_stats("before");
+    uint32_t took;
+    const ShadowStats s0 = shadow_stats();
+    check("space X reads through 1,400 tables", check_big(x, 2000u, page_x, &took));
+    puts_("[PI4-EL1]        building X took ");
+    dec(took);
+    puts_(" us\n");
+    check("space Y reads through 1,400 tables", check_big(y, 2001u, page_y, &took));
+    puts_("[PI4-EL1]        building Y took ");
+    dec(took);
+    puts_(" us\n");
+    const ShadowStats s1 = shadow_stats();
+    check("building Y evicted X's shadow (pool full)", s1.evictions > s0.evictions);
+    check("back to X: rebuilt, still right", check_big(x, 2000u, page_x, &took));
+    check("back to Y: rebuilt, still right", check_big(y, 2001u, page_y, &took));
+    const ShadowStats s2 = shadow_stats();
+    check("each switch rebuilt the other space", s2.roots_built >= s1.roots_built + 2);
+    print_stats("after");
+    load_ttbr0(ttbr0_l1, 1000u);
+    check("the first space still works after all evictions", rd64(TEST_VA + 0x18) == page_b[3]);
+    uint32_t good = 0;
+    for (uint32_t i = 0; i < SMALL_ROOTS; i += 23) good += check_small(i);
+    check("a sample of the 300 spaces still works after all evictions", good == (SMALL_ROOTS + 22) / 23);
+    load_ttbr0(ttbr0_l1, 1000u);
 }
 
 void el1_test_main(uint64_t dtb) {
@@ -269,6 +497,11 @@ void el1_test_main(uint64_t dtb) {
     puts_("\n");
     test_calls_and_timer();
     test_16k();
+    test_el0();
+    test_many_roots();
+    test_pool_eviction();
+    print_stats("at the end");
+    __asm__ volatile("msr sctlr_el1, %0\nisb" ::"r"(0x30d00800ULL)); /* MMU off before the reset call */
     puts_(g_failures ? "[PI4-EL1] FAIL, checks failed: " : "[PI4-EL1] PASS, all checks\n");
     if (g_failures) {
         dec(g_failures);
