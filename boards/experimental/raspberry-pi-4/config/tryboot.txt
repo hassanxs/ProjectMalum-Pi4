@@ -1,0 +1,14 @@
+# Project Malum, Raspberry Pi 4: the bootloader reads this instead of config.txt once, after
+# `sudo reboot '0 tryboot'`. The next start reads config.txt again, so a failed test needs only a power cycle.
+# The image is in malum/ on the boot partition. No os_prefix: the firmware has to load the normal device tree
+# from the partition's root, or it applies no overlay and the PL011 stays on Bluetooth's pins (tried 2026-12-31).
+# The firmware's own armstub starts the image at EL2, with the device tree's address in x0.
+kernel=malum/pi4_probe.img
+kernel_address=0x80000
+arm_64bit=1
+os_check=0
+auto_initramfs=0
+# PL011 on GPIO 14/15 (pins 8/10) at 115200 8N1; Bluetooth gets the mini UART's place, unused.
+enable_uart=1
+dtoverlay=disable-bt
+uart_2ndstage=1
