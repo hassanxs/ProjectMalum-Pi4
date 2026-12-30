@@ -157,6 +157,59 @@ SHIM_CFLAGS = (
 )
 
 
+# Target cores. The Cortex-A76 (Pi 5, default) builds as it always has. The Cortex-A72 (Pi 4) is ARMv8.0 with
+# CRC32 only: the shim is built without LSE, PAN, FP16 and crypto (MALUM_NO_*, see README.md), the fixed slots and
+# hw_crypt.S assemble for plain ARMv8.0, and everything built is scanned for instructions the core doesn't have.
+CPU_PROFILES = {
+    "cortex-a76": {"shim_cflags": SHIM_CFLAGS, "slot_march": "armv8.2-a", "hw_crypt_march": "armv8.5-a", "v8_0": False},
+    "cortex-a72": {
+        "shim_cflags": tuple(f for f in SHIM_CFLAGS if not f.startswith("-mcpu="))
+        + ("-mcpu=cortex-a72+nocrypto", "-mno-outline-atomics", "-DMALUM_NO_LSE", "-DMALUM_NO_PAN", "-DMALUM_NO_FP16"),
+        "slot_march": "armv8-a",
+        "hw_crypt_march": "armv8-a",
+        "v8_0": True,
+    },
+}
+_cpu = CPU_PROFILES["cortex-a76"]
+
+
+def use_cpu(name: str) -> None:
+    """Select the target core for every build function below."""
+    global _cpu
+    _cpu = CPU_PROFILES[name]
+
+
+def scan_armv8_0_only(blob: bytes, base_va: int, name: str) -> None:
+    """Reject ARMv8.1+ (LSE, LRCPC, PAN/UAO/SSBS, SB) and cryptography instructions in code built for an ARMv8.0
+    core. From Pumila's Pi 3 injector (github.com/msfbeast/pumila, malum-xlate/pi3/pi3_el1_shim.py, MIT)."""
+    bad: list[tuple[int, int, str]] = []
+    for i in range(0, len(blob) - (len(blob) % 4), 4):
+        w = struct.unpack_from("<I", blob, i)[0]
+        va = base_va + i
+        if (w & 0x3FA07C00) == 0x08A07C00:
+            bad.append((va, w, "LSE_CAS"))
+        elif (w & 0xBFA07C00) == 0x08207C00:
+            bad.append((va, w, "LSE_CASP"))
+        elif (w & 0x3F20FC00) == 0x38208000:
+            bad.append((va, w, "LSE_SWP"))
+        elif (w & 0x3F208C00) == 0x38200000:
+            bad.append((va, w, "LSE_LDOP"))
+        elif (w & 0x3FFFFC00) == 0x38BFC000:
+            bad.append((va, w, "LRCPC_LDAPR"))
+        elif (w & 0xFFFFF0FF) in (0xD500409F, 0xD500407F, 0xD503403F):
+            bad.append((va, w, "MSR_PAN_UAO_SSBS_imm"))
+        elif (w & 0xFFFFFFE0) in (0xD5184260, 0xD5384260, 0xD5184280, 0xD5384280):
+            bad.append((va, w, "MSR_MRS_PAN_UAO"))
+        elif w == 0xD50330FF:
+            bad.append((va, w, "SB"))
+        elif ((w & 0xFFFFCC00) in (0x4E284800, 0x5E280800) or (w & 0xFFE08C00) == 0x5E000000
+              or (w & 0xBFE0FC00) == 0x0EE0E000):
+            bad.append((va, w, "CRYPTO"))
+    if bad:
+        preview = ", ".join(f"{va:#x}:{kind}({w:#010x})" for va, w, kind in bad[:8])
+        raise RuntimeError(f"{name} contains non-ARMv8.0 instructions: {preview}")
+
+
 def compile_shim(work: Path) -> tuple[bytes, dict[str, int]]:
     work.mkdir(parents=True, exist_ok=True)
     script = f"""
@@ -169,10 +222,12 @@ SECTIONS {{
 """
     sources = [SRC / "malum_el1_shim.c", SRC / "fcma_fp.S", SRC / "lse2_ops.S"]
     if clang_tools.enabled():
-        linked = clang_tools.build(work, sources, list(SHIM_CFLAGS), script)
+        linked = clang_tools.build(work, sources, list(_cpu["shim_cflags"]), script)
         shim, syms = clang_tools.text_only(linked, "EL1 shim"), linked.symbols
     else:
         shim, syms = gnu_shim(work, sources, script)
+    if _cpu["v8_0"]:
+        scan_armv8_0_only(shim, SHIM_VA, "EL1 shim")
     tramp_end = ((SHIM_VA + len(shim) + 63) & ~63) + TRAMP_COUNT * TRAMP_STRIDE
     if not shim or tramp_end > IMAGE4_GATE_VA:
         raise RuntimeError(
@@ -187,7 +242,7 @@ def gnu_shim(work: Path, sources: list[Path], script: str) -> tuple[bytes, dict[
     elf = work / "malum_el1_shim.elf"
     subprocess.run(
         [
-            "aarch64-linux-gnu-gcc", *SHIM_CFLAGS, "-static", "-no-pie",
+            "aarch64-linux-gnu-gcc", *_cpu["shim_cflags"], "-static", "-no-pie",
             "-Wl,--build-id=none", "-Wl,--no-warn-rwx-segments", "-Wl,-T," + str(ld_script),
             *map(str, sources), "-o", str(elf),
         ],
@@ -586,12 +641,15 @@ HW_CRYPT_CALLS = {  # nop slot -> corecrypto AES-256 routine
 def assemble_hw_crypt(work: Path) -> bytes:
     src = SRC / "hw_crypt.S"
     if clang_tools.enabled():
-        linked = clang_tools.build(work, [src], ["-march=armv8.5-a"], "SECTIONS { . = 0; .text : { *(.text*) } }")
+        linked = clang_tools.build(work, [src], ["-march=" + _cpu["hw_crypt_march"]],
+                                   "SECTIONS { . = 0; .text : { *(.text*) } }")
         code, syms = bytearray(clang_tools.text_only(linked, "hw_crypt.S")), linked.symbols
     else:
         code, syms = gnu_hw_crypt(work, src)
     if len(code) > HW_CRYPT_SIZE:
         raise RuntimeError(f"hw_crypt.S is {len(code)} B, max {HW_CRYPT_SIZE}")
+    if _cpu["v8_0"]:
+        scan_armv8_0_only(bytes(code), HW_CRYPT_VA, "hw_crypt.S")
     for sym, target in HW_CRYPT_CALLS.items():
         struct.pack_into("<I", code, syms[sym], enc_bl(HW_CRYPT_VA + syms[sym], target))
     return bytes(code) + b"\x1f\x20\x03\xd5" * ((HW_CRYPT_SIZE - len(code)) // 4)
@@ -599,7 +657,7 @@ def assemble_hw_crypt(work: Path) -> bytes:
 
 def gnu_hw_crypt(work: Path, src: Path) -> tuple[bytearray, dict[str, int]]:
     obj, binf = work / "hw_crypt.o", work / "hw_crypt.bin"
-    subprocess.run(["aarch64-linux-gnu-as", "-march=armv8.5-a", str(src), "-o", str(obj)], check=True)
+    subprocess.run(["aarch64-linux-gnu-as", "-march=" + _cpu["hw_crypt_march"], str(src), "-o", str(obj)], check=True)
     subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", "-j", ".text", str(obj), str(binf)], check=True)
     syms = {p[2]: int(p[0], 16) for p in (line.split() for line in subprocess.run(
         ["aarch64-linux-gnu-nm", str(obj)], capture_output=True, text=True, check=True).stdout.splitlines())
@@ -667,13 +725,15 @@ SECTIONS {{
 ASSERT(SIZEOF(.extra) == 0, "{name}.S must be pure .text")
 """
     if clang_tools.enabled():
-        linked = clang_tools.build(work, [SRC / f"{name}.S"], ["-march=armv8.2-a"], script, defsyms)
+        linked = clang_tools.build(work, [SRC / f"{name}.S"], ["-march=" + _cpu["slot_march"]], script, defsyms)
         code = clang_tools.text_only(linked, f"{name}.S")
         syms = {k: v for k, v in linked.globals.items() if k not in defsyms}
     else:
         code, syms = gnu_slot(work, name, script, defsyms)
     if not code or len(code) > slot or len(code) % 4:
         raise RuntimeError(f"{name}.S is {len(code)} B; the slot holds {slot:#x} B")
+    if _cpu["v8_0"]:
+        scan_armv8_0_only(code, va, f"{name}.S")
     if any(not va <= v < va + len(code) for v in syms.values()):
         raise RuntimeError(f"{name}.S symbol outside its linked code")
     return code, syms
@@ -682,7 +742,8 @@ ASSERT(SIZEOF(.extra) == 0, "{name}.S must be pure .text")
 def gnu_slot(work: Path, name: str, script: str, defsyms: dict[str, int]) -> tuple[bytes, dict[str, int]]:
     lds, obj, elf, binf = (work / f"{name}{ext}" for ext in (".ld", ".o", ".elf", ".bin"))
     lds.write_text(script)
-    subprocess.run(["aarch64-linux-gnu-as", "-march=armv8.2-a", str(SRC / f"{name}.S"), "-o", str(obj)], check=True)
+    subprocess.run(["aarch64-linux-gnu-as", "-march=" + _cpu["slot_march"], str(SRC / f"{name}.S"), "-o", str(obj)],
+                   check=True)
     subprocess.run(
         ["aarch64-linux-gnu-ld", "--build-id=none", "-T", str(lds),
          *(f"--defsym={k}={v:#x}" for k, v in defsyms.items()), str(obj), "-o", str(elf)],
@@ -1091,6 +1152,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="permit CSR_ALLOW_KERNEL_DEBUGGER (0x8), which is rejected by default because debug=0x14e hangs boot",
     )
+    ap.add_argument("--cpu", choices=sorted(CPU_PROFILES), default="cortex-a76",
+                    help="target core: cortex-a76 (Pi 5, default) or cortex-a72 (Pi 4, ARMv8.0: see CPU_PROFILES)")
     return ap
 
 
@@ -1107,6 +1170,7 @@ def main(argv: list[str] | None = None) -> None:
         except ValueError as exc:
             ap.error(str(exc))
 
+    use_cpu(args.cpu)
     shim, syms = compile_shim(args.work_dir)
     cache_code, cache_syms = link_cache_support(args.work_dir)
     flagm_code, flagm_syms = link_flagm_fast(args.work_dir, syms)
