@@ -28,8 +28,21 @@ FAIRPLAY_START_VA = 0xFFFFFE0008C62A60
 FAIRPLAY_START_ORIG = 0xA9BE4FF4
 
 
-def translate_insn(w: int, *, no_rcpc: bool = False) -> tuple[int, str | None]:
+# CPU presets for --cpu: which ARMv8.1/8.2 features the target lacks. The Cortex-A76 (Pi 5) has them all.
+# The Cortex-A72 (Pi 4) and Cortex-A53 (Pi 3) are ARMv8.0: no LRCPC, PAN, UAO or SSBS.
+CPUS = {
+    "cortex-a76": {},
+    "cortex-a72": {"no_rcpc": True, "no_pan": True},
+}
+
+
+def translate_insn(w: int, *, no_rcpc: bool = False, no_pan: bool = False) -> tuple[int, str | None]:
     """Translate a single 32-bit little-endian ARMv8.3-A/8.4-A/8.5-A opcode to ARMv8.2-A.
+
+    no_rcpc and no_pan are for ARMv8.0 cores (Cortex-A72, Cortex-A53), see CPUS. no_pan rewrites what the kernel
+    does with PSTATE.PAN, PSTATE.UAO and PSTATE.SSBS: setting them becomes NOP, MRS PAN reads it as set (bit 22,
+    which XNU asserts on context switches) and MRS UAO as clear. The shim's MALUM_NO_PAN is the same choice for the
+    code it carries. Without PAN the kernel loses that protection; nothing replaces it.
 
     Returns (new_word, category) where category is None if the instruction is unchanged.
     """
@@ -63,6 +76,14 @@ def translate_insn(w: int, *, no_rcpc: bool = False) -> tuple[int, str | None]:
         return 0xD503201F, "sb"  # ARMv8.4/8.5 MSR DIT/SSBS/TCO -> NOP
     if (w & 0xFFFFFFE0) in (0xD53B42A0, 0xD53B42C0, 0xD53B42E0):
         return 0xAA1F03E0 | (w & 31), "sb"  # ARMv8.4/8.5 MRS Xt, DIT/SSBS/TCO -> MOV Xt, XZR
+    if no_pan:
+        # MSR PAN/UAO/SSBS, #imm (imm in CRm) and MSR PAN/UAO, Xt -> NOP
+        if (w & 0xFFFFF0FF) in (0xD500409F, 0xD500407F, 0xD503403F) or (w & 0xFFFFFFE0) in (0xD5184260, 0xD5184280):
+            return 0xD503201F, "pan"
+        if (w & 0xFFFFFFE0) == 0xD5384260:  # MRS Xt, PAN -> MOV Wt, #0x400000
+            return 0x52A00800 | (w & 31), "pan"
+        if (w & 0xFFFFFFE0) == 0xD5384280:  # MRS Xt, UAO -> MOV Xt, XZR
+            return 0xAA1F03E0 | (w & 31), "pan"
     return w, None
 
 
@@ -73,6 +94,7 @@ def translate_buffer(
     apply_vma2_patches: bool = True,
     *,
     no_rcpc: bool = False,
+    no_pan: bool = False,
 ) -> dict[str, int]:
     """Translate ARM64e instructions in-place across [text_exec_off, text_exec_off + text_exec_sz).
 
@@ -91,10 +113,12 @@ def translate_buffer(
     counts = {"ret": 0, "eret": 0, "br": 0, "blr": 0, "nop": 0, "pacga": 0, "sb": 0, "fips": 0, "fairplay": 0}
     if no_rcpc:
         counts["rcpc"] = 0
+    if no_pan:
+        counts["pan"] = 0
     view = memoryview(buf)[text_exec_off : text_exec_off + text_exec_sz].cast("I")
     try:
         for i in range(len(view)):
-            new_w, kind = translate_insn(view[i], no_rcpc=no_rcpc)
+            new_w, kind = translate_insn(view[i], no_rcpc=no_rcpc, no_pan=no_pan)
             if kind is not None:
                 view[i] = new_w
                 counts[kind] += 1
@@ -124,6 +148,8 @@ def main() -> None:
     ap.add_argument("--text-exec-off", type=lambda s: int(s, 0), default=VMA2_TEXT_EXEC_OFF)
     ap.add_argument("--text-exec-size", type=lambda s: int(s, 0), default=VMA2_TEXT_EXEC_SIZE)
     ap.add_argument("--no-vma2-patches", action="store_true", help="Skip corecrypto FIPS and FairPlayIOKit patches")
+    ap.add_argument("--cpu", choices=sorted(CPUS), default="cortex-a76",
+                    help="Target core: cortex-a76 (Pi 5, default) or cortex-a72 (Pi 4: also LDAPR, PAN, UAO, SSBS)")
     args = ap.parse_args()
 
     if not args.in_img.is_file():
@@ -131,20 +157,22 @@ def main() -> None:
 
     t0 = time.time()
     buf = bytearray(args.in_img.read_bytes())
-    counts = translate_buffer(buf, args.text_exec_off, args.text_exec_size, not args.no_vma2_patches)
+    counts = translate_buffer(buf, args.text_exec_off, args.text_exec_size, not args.no_vma2_patches, **CPUS[args.cpu])
 
     args.out_img.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = args.out_img.with_suffix(args.out_img.suffix + ".tmp")
     tmp_out.write_bytes(buf)
     os.replace(tmp_out, args.out_img)
 
-    tot = sum(counts[k] for k in ("ret", "eret", "br", "blr", "nop", "pacga", "sb"))
+    tot = sum(counts[k] for k in ("ret", "eret", "br", "blr", "nop", "pacga", "sb", "rcpc", "pan") if k in counts)
     print(f"Translated {args.out_img} ({len(buf):,} B) in {time.time() - t0:.2f}s — {tot:,} instructions rewritten 1:1:")
     print(
         f"  RET={counts['ret']:,} ERET={counts['eret']:,} BR={counts['br']:,} BLR={counts['blr']:,} "
         f"NOP(PAC/AUT/XPAC)={counts['nop']:,} PACGA={counts['pacga']:,} SB/TLBI/SYS={counts['sb']:,} "
         f"FIPS={counts['fips']} FairPlay={counts['fairplay']}"
     )
+    if args.cpu != "cortex-a76":
+        print(f"  {args.cpu}: LDAPR->LDAR={counts.get('rcpc', 0):,} PAN/UAO/SSBS={counts.get('pan', 0):,}")
 
 
 if __name__ == "__main__":

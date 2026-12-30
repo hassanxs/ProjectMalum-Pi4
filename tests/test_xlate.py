@@ -31,6 +31,33 @@ class TestTranslateInsn(unittest.TestCase):
         self.assertEqual(counts["rcpc"], 1)
         self.assertEqual(struct.unpack("<3I", buf), (0x38BFC020, 0x08DFFC20, 0x38BFC020))
 
+    def test_without_pan(self) -> None:
+        # Encodings from llvm-mc. MSR PAN/UAO/SSBS #imm and MSR PAN/UAO, Xt -> NOP.
+        for word in (0xD500419F, 0xD500409F, 0xD500417F, 0xD503413F, 0xD5184263, 0xD5184284):
+            self.assertEqual(malum_xlate.translate_insn(word), (word, None))
+            self.assertEqual(malum_xlate.translate_insn(word, no_pan=True), (0xD503201F, "pan"))
+        # MRS Xt, PAN reads as set (MOV Wt, #0x400000); MRS Xt, UAO as clear (MOV Xt, XZR); XZR as Rt too.
+        for src, dst in ((0xD5384265, 0x52A00805), (0xD538427F, 0x52A0081F), (0xD5384286, 0xAA1F03E6)):
+            self.assertEqual(malum_xlate.translate_insn(src), (src, None))
+            self.assertEqual(malum_xlate.translate_insn(src, no_pan=True), (dst, "pan"))
+        # Neighbours stay: MSR DAIFSet, XAFLAG, MSR DIT #imm (already a NOP for every CPU), MRS NZCV, MSR SPSel.
+        for word in (0xD50340DF, 0xD500403F, 0xD50340BF, 0xD53B4200, 0xD50040BF):
+            self.assertEqual(malum_xlate.translate_insn(word, no_pan=True), malum_xlate.translate_insn(word))
+        buf = bytearray(struct.pack("<4I", 0xD500419F, 0xD5384265, 0xF8BFC020, 0xD65F0BFF))
+        counts = malum_xlate.translate_buffer(buf, 0, 16, False, **malum_xlate.CPUS["cortex-a72"])
+        self.assertEqual((counts["pan"], counts["rcpc"], counts["ret"]), (2, 1, 1))
+        self.assertEqual(struct.unpack("<4I", buf), (0xD503201F, 0x52A00805, 0xC8DFFC20, 0xD65F03C0))
+
+    def test_default_cpu_is_unchanged(self) -> None:
+        # The Pi 5's preset adds nothing, so its kernel is the same as without --cpu.
+        self.assertEqual(malum_xlate.CPUS["cortex-a76"], {})
+        words = (0xD500419F, 0xD5384265, 0xF8BFC020, 0xD503413F, 0xD65F0BFF)
+        a = bytearray(struct.pack("<5I", *words))
+        b = bytearray(a)
+        malum_xlate.translate_buffer(a, 0, 20, False)
+        malum_xlate.translate_buffer(b, 0, 20, False, **malum_xlate.CPUS["cortex-a76"])
+        self.assertEqual(a, b)
+
     def test_ret_pac_variants(self) -> None:
         self.assertEqual(malum_xlate.translate_insn(0xD65F0BFF), (0xD65F03C0, "ret"))  # RETAA -> RET
         self.assertEqual(malum_xlate.translate_insn(0xD65F0FFF), (0xD65F03C0, "ret"))  # RETAB -> RET
