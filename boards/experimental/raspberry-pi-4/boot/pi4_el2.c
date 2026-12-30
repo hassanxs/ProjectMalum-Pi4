@@ -6,11 +6,15 @@
  *     manager's watchdog; CPU_ON is not there yet (the firmware's spin table will do).
  *   - The counter runs at 54 MHz from the crystal. EL2 sets the local prescaler for 24 MHz (measured on the board:
  *     the write takes effect from EL2), but CNTFRQ_EL0 can only be written at EL3 and still says 54 MHz.
- *   - The A72 has no 16 KiB pages, LSE or LRCPC: Apple's kernel needs the shadow MMU (PI4-PORTING-PLAN.md §4.1)
- *     before it can run here. Until then the stub enters a test program at EL1 (pi4_el1_test.c).
+ *   - The A72 has no 16 KiB pages, LSE or LRCPC. EL2 runs the shadow MMU (pi4_shadow_mmu.c, Pumila's, with the
+ *     Pi 4's layout): stage 2 on, the guest's translation registers and TLB maintenance trapped, its 16 KiB tables
+ *     copied into 4 KiB ones. Until Apple's kernel can run, the stub enters a test program at EL1 (pi4_el1_test.c),
+ *     copied to 0x40000000, where the kernel will be.
  * Written from general knowledge of the Arm architecture and the Pi 5's stub; the Pi 4's addresses were measured on
  * the board (README.md). */
 #include <stdint.h>
+
+#include "pi4_shadow_mmu.h"
 
 #define PI4_UART_BASE       0xFE201000UL /* PL011 UART0, on GPIO 14/15 with dtoverlay=disable-bt */
 #define PI4_GICD_BASE       0xFF841000UL
@@ -25,9 +29,18 @@
 
 #define MAX_CPUS 4
 
-#define HCR_RW    (1ULL << 31)
+#define HCR_VM    (1ULL << 0)
+#define HCR_DC    (1ULL << 12)
+#define HCR_TID3  (1ULL << 18)
 #define HCR_TSC   (1ULL << 19)
 #define HCR_TIDCP (1ULL << 20)
+#define HCR_TTLB  (1ULL << 25)
+#define HCR_TVM   (1ULL << 26)
+#define HCR_RW    (1ULL << 31)
+
+#define GUEST_ENTRY_PA 0x40000000ULL /* the EL1 test now, Apple's kernel later */
+#define MALUM_HVC_PT_ATOMIC 0x77770010ULL /* an atomic on a page table (shadow_mmu_lse_hvc) */
+#define MALUM_HVC_REFETCH   0x77770001ULL /* EL0_UNHANDLED; the shim's lookup reports too */
 
 #define PSCI_VERSION       0x84000000ULL
 #define PSCI_CPU_ON        0xc4000003ULL
@@ -39,13 +52,6 @@
 /* Malum's own HVCs, as the Pi 5's stub answers them (boards/raspberry-pi-5/boot/malum_el2.c). */
 #define MALUM_HVC_TIMER_RELAY_ACK 0x77770007ULL
 #define MALUM_HVC_BREADCRUMB      0x77770003ULL
-
-typedef struct {
-    uint64_t x[31];
-    uint64_t elr;
-    uint64_t spsr;
-    uint64_t pad;
-} TrapFrame;
 
 _Static_assert(sizeof(TrapFrame) == 272, "TrapFrame must match SAVE_REGS in pi4_el2.S");
 
@@ -68,6 +74,11 @@ static void uart_puts(const char *s) {
 static void uart_flush(void) {
     while (rd32(PI4_UART_BASE + 0x18) & (1u << 3)) {} /* FR.BUSY */
 }
+
+static void uart_hex(uint64_t v);
+void uart_puts_raw(const char *s) { uart_puts(s); }
+void uart_hex_raw(uint64_t v) { uart_hex(v); }
+Pi4Stats pi4_stats;
 
 static void uart_hex(uint64_t v) {
     uart_puts("0x");
@@ -109,14 +120,19 @@ static uint32_t g_hvc_logs, g_sysreg_logs;
 
 static void el2_setup_cpu(uint64_t cpu) {
     uint64_t midr = SYSREG(midr_el1);
-    /* EL1 is AArch64; SMC and IMPLEMENTATION DEFINED system registers trap here. HCR_EL2.VM stays 0 until the
-     * shadow MMU exists. WFI and WFE are not trapped: EL1 takes the GIC-400's interrupts itself (IMO = 0). */
-    uint64_t hcr = HCR_RW | HCR_TIDCP | HCR_TSC;
+    /* EL1 is AArch64 with stage 2 on. The shadow MMU traps its translation registers (TVM), TLB maintenance (TTLB)
+     * and ID registers (TID3, to offer 16 KiB pages); SMC and IMPLEMENTATION DEFINED registers trap too. DC makes
+     * the guest's accesses cacheable until it turns its MMU on, so EL2's cacheable view of its page tables stays
+     * current; the shadow MMU clears it then. WFI and WFE are not trapped: EL1 takes the GIC-400's interrupts
+     * itself (IMO = 0), the Pi 3's software interrupt controller isn't needed. */
+    uint64_t hcr = HCR_RW | HCR_VM | HCR_TVM | HCR_TTLB | HCR_TID3 | HCR_TIDCP | HCR_TSC | HCR_DC;
     __asm__ volatile("msr hcr_el2, %0" ::"r"(hcr));
     __asm__ volatile("msr cnthctl_el2, %0" ::"r"(3ULL)); /* EL1 may use the physical counter and timer */
     __asm__ volatile("msr cntvoff_el2, %0" ::"r"(0ULL));
     __asm__ volatile("msr cptr_el2, %0" ::"r"(0x33ffULL)); /* no FP/SIMD traps */
-    __asm__ volatile("msr mdcr_el2, %0" ::"r"(0ULL));
+    /* Reset leaves these unknown and the OS lock on, which would mask the software steps the shadow MMU uses. */
+    __asm__ volatile("mrs x9, pmcr_el0\nubfx x9, x9, #11, #5\nmsr mdcr_el2, x9" ::: "x9");
+    __asm__ volatile("msr hstr_el2, xzr\nmsr mdscr_el1, xzr\nmsr oslar_el1, xzr");
     __asm__ volatile("msr vpidr_el2, %0" ::"r"(midr));
     __asm__ volatile("msr vmpidr_el2, %0" ::"r"(0x80000000ULL | cpu));
 
@@ -199,17 +215,64 @@ static void handle_call(TrapFrame *tf) {
     }
 }
 
+/* The faulting IPA of a stage-2 data abort, in HPFAR_EL2's format (IPA[47:12] in bits [39:4]). The architecture
+ * keeps HPFAR_EL2 valid for stage-2 translation and access-flag faults, and for faults during a stage-1 table walk,
+ * but not for a stage-2 permission fault on an ordinary access. The Cortex-A72 leaves it stale there (tried on the
+ * board: the shadow MMU looked at the wrong page and the guest's store faulted forever), QEMU fills it in. So for
+ * those, translate FAR through the guest's current stage 1 with AT S1E1R, keeping the guest's PAR_EL1. Returns 0 if
+ * the address can't be found; the guest then retries the access. */
+static uint64_t s2_fault_hpfar(uint64_t esr, uint64_t far) {
+    const uint64_t dfsc = esr & 0x3f, s1ptw = (esr >> 7) & 1;
+    if (s1ptw || (dfsc & 0x3c) != 0x0c) return SYSREG(hpfar_el2); /* not a permission fault, or during a walk */
+    const uint64_t guest_par = SYSREG(par_el1);
+    __asm__ volatile("at s1e1r, %0\nisb" ::"r"(far) : "memory");
+    const uint64_t par = SYSREG(par_el1);
+    __asm__ volatile("msr par_el1, %0" ::"r"(guest_par));
+    if (par & 1) return 0;
+    return (par & 0x0000fffffffff000ULL) >> 8;
+}
+
 void el2_handle_sync(TrapFrame *tf) {
     const uint64_t esr = SYSREG(esr_el2);
     const uint32_t ec = (uint32_t)((esr >> 26) & 0x3f);
     const uint32_t iss = (uint32_t)(esr & 0x1ffffff);
 
+    if (ec == 0x24u) {
+        const uint64_t far = SYSREG(far_el2), hpfar = s2_fault_hpfar(esr, far);
+        /* A guest stuck on one access shows itself once, instead of a silent hang. */
+        static uint64_t last_elr, repeats;
+        repeats = tf->elr == last_elr ? repeats + 1 : 0;
+        last_elr = tf->elr;
+        if (repeats == 1000) {
+            uart_puts("[PI4-EL2] stage-2 fault repeats: ESR=");
+            uart_hex(esr);
+            uart_puts(" FAR=");
+            uart_hex(far);
+            uart_puts(" HPFAR=");
+            uart_hex(SYSREG(hpfar_el2));
+            uart_puts(" resolved=");
+            uart_hex(hpfar);
+            uart_puts(" ELR=");
+            uart_hex(tf->elr);
+            uart_puts("\n");
+        }
+        if (hpfar == 0) return; /* address unknown: let the guest retry */
+        if (shadow_mmu_handle_s2_dabt(tf, esr, far, hpfar)) return;
+    }
+    if (ec == 0x32u && shadow_mmu_handle_step(tf)) return;
     if (ec == 0x16u || ec == 0x17u) { /* HVC, SMC */
-        handle_call(tf);
+        if (tf->x[0] == MALUM_HVC_PT_ATOMIC) {
+            shadow_mmu_lse_hvc(tf);
+        } else if (tf->x[0] == MALUM_HVC_REFETCH && shadow_mmu_record_refetch(tf->x[1], tf->x[2], tf->x[3])) {
+            tf->x[0] = 0ULL;
+        } else {
+            handle_call(tf);
+        }
         if (ec == 0x17u) tf->elr += 4; /* an SMC's ELR points at the SMC itself */
         return;
     }
-    if (ec == 0x18u) { /* MSR/MRS of an IMPLEMENTATION DEFINED register: reads give 0, writes are dropped */
+    if (ec == 0x18u && shadow_mmu_handle_sysreg(tf, iss)) return;
+    if (ec == 0x18u) { /* other trapped MSR/MRS (IMPLEMENTATION DEFINED): reads give 0, writes are dropped */
         const uint32_t is_read = iss & 1u, rt = (iss >> 5) & 31u;
         if (g_sysreg_logs < 24u) {
             g_sysreg_logs++;
@@ -233,7 +296,22 @@ void el2_secondary_main(uint64_t cpu) {
 }
 
 extern _Noreturn void enter_el1(uint64_t entry, uint64_t x0);
-extern void el1_test_entry(void);
+extern const uint8_t el1_payload_start[], el1_payload_end[];
+
+/* The EL1 test is linked for GUEST_ENTRY_PA and carried in this image (pi4_el1_payload.S). Copied with EL2's MMU on,
+ * so through the cache: clean it to the point of coherency, and drop stale instructions. */
+static void load_guest(void) {
+    const uint64_t len = (uint64_t)(el1_payload_end - el1_payload_start);
+    volatile uint8_t *dst = (volatile uint8_t *)GUEST_ENTRY_PA;
+    for (uint64_t i = 0; i < len; ++i) dst[i] = el1_payload_start[i];
+    for (uint64_t a = GUEST_ENTRY_PA & ~63ULL; a < GUEST_ENTRY_PA + len; a += 64) __asm__ volatile("dc civac, %0" ::"r"(a));
+    __asm__ volatile("dsb sy\nic iallu\ndsb sy\nisb" ::: "memory");
+    uart_puts("[PI4-EL2] EL1 test copied to ");
+    uart_hex(GUEST_ENTRY_PA);
+    uart_puts(", ");
+    uart_hex(len);
+    uart_puts(" bytes\n");
+}
 
 static uint32_t fdt_be32(uint64_t addr) {
     const volatile uint8_t *b = (const volatile uint8_t *)addr;
@@ -263,7 +341,10 @@ void el2_main(uint64_t dtb) {
     uart_hex(SYSREG(cntfrq_el0));
     uart_puts("\n");
 
+    shadow_mmu_init();
+    uart_puts("[PI4-EL2] shadow MMU on: stage 2 and EL2's MMU, 16 KiB guest tables shadowed in 4 KiB\n");
+    load_guest();
     el2_setup_cpu(0);
     uart_puts("[PI4-EL2] entering the EL1 test\n");
-    enter_el1((uint64_t)(uintptr_t)el1_test_entry, dtb);
+    enter_el1(GUEST_ENTRY_PA, dtb);
 }

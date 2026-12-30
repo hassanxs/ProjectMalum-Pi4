@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Builds the Raspberry Pi 4's EL2 stub with its EL1 test and, with --qemu, runs it on QEMU's raspi4b.
+"""Builds the Raspberry Pi 4's EL2 stub, with the shadow MMU and its EL1 test, and with --qemu runs it on raspi4b.
 
 The image is build/work/raspberry-pi-4/pi4_el2.img. On the board it goes into malum/ on the boot partition, started
 once through tryboot (README.md in the folder above). It holds none of Apple's files.
@@ -14,7 +14,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 OUT = ROOT / "build/work/raspberry-pi-4"
-SOURCES = ["pi4_el2.S", "pi4_el2.c", "pi4_el1_test.S", "pi4_el1_test.c"]
+SOURCES = ["pi4_el2.S", "pi4_el2.c", "pi4_shadow_mmu.c", "pi4_el1_payload.S"]
+EL1_SOURCES = ["pi4_el1_test.S", "pi4_el1_test.c"]
 CFLAGS = ["-ffreestanding", "-nostdlib", "-nostartfiles", "-mgeneral-regs-only", "-mcpu=cortex-a72+nocrypto",
           "-O2", "-fno-pie", "-no-pie", "-fno-stack-protector", "-Wall", "-Wextra", "-Werror",
           "-Wl,--build-id=none", "-Wl,--no-warn-rwx-segments"]
@@ -29,7 +30,13 @@ def build(for_qemu: bool = False) -> Path:
     name = "pi4_el2_qemu" if for_qemu else "pi4_el2"
     elf, img = OUT / f"{name}.elf", OUT / f"{name}.img"
     defines = ["-DPI4_EL2_QEMU"] if for_qemu else []
-    subprocess.run([cc, *CFLAGS, *defines, "-T", str(HERE / "pi4_el2.ld"), "-o", str(elf),
+    # The EL1 test first: its own link at 0x40000000, carried in the stub as data (pi4_el1_payload.S).
+    el1_elf, el1_bin = OUT / f"{name}_el1.elf", OUT / f"{name}_el1.bin"
+    subprocess.run([cc, *CFLAGS, *defines, "-T", str(HERE / "pi4_el1_test.ld"), "-o", str(el1_elf),
+                    *(str(HERE / s) for s in EL1_SOURCES)], check=True)
+    subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", str(el1_elf), str(el1_bin)], check=True)
+    subprocess.run([cc, *CFLAGS, *defines, f'-DEL1_BIN="{el1_bin}"', "-I", str(HERE),
+                    "-T", str(HERE / "pi4_el2.ld"), "-o", str(elf),
                     *(str(HERE / s) for s in SOURCES)], check=True)
     subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", str(elf), str(img)], check=True)
     print(f"{img} ({img.stat().st_size} bytes)")

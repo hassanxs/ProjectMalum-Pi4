@@ -28,6 +28,28 @@ board (2026-12-31) the test passed: 10 of 10 interrupts, the counter at 24.00 MH
 and SYSTEM_RESET brought the board back into its normal system. `CNTFRQ_EL0` still says 54 MHz: only EL3 can set it,
 which the firmware's armstub doesn't.
 
+## The shadow MMU
+
+Apple's kernel uses 16 KiB pages; the A72 walks only 4 KiB and 64 KiB tables. `boot/pi4_shadow_mmu.c` is Pumila's
+shadow MMU for the Pi 3 (github.com/msfbeast/pumila, `malum-xlate/pi3/shadow_mmu.c` at `065b68e`, MIT) with the
+Pi 4's memory layout (`pi4_shadow_mmu.h`). The stub turns stage 2 on, traps the guest's translation registers, TLB
+maintenance and ID registers, keeps 4 KiB copies of its 16 KiB tables in a 160 MiB pool at `0x02000000`, and
+write-protects the guest's tables in stage 2 so each change to them reaches the copies. The EL1 test now runs at
+`0x40000000`, where Apple's kernel will, and checks it: `ID_AA64MMFR0_EL1` offers 16 KiB pages, tables like the
+kernel's (47 bits, three levels) turn the MMU on, reads through 16 KiB pages, a 32 MiB block and a TTBR1 page, a
+changed live entry, and a translation fault for a removed page. On the 8 GB board (2026-12-31) all 12 checks pass.
+
+Two things differ from the Pi 3:
+
+- The Pi 3 kept everything in its one GiB and masked the stage-2 index to 9 bits; here the guest's tables may lie
+  anywhere below `0xFC000000`.
+- For a stage-2 permission fault on an ordinary access the A72 leaves `HPFAR_EL2` stale (the architecture allows
+  that; QEMU fills it in). The first run on the board looped on the guest's first store to a page table. The stub
+  now finds the address with `AT S1E1R` on `FAR_EL2` (`s2_fault_hpfar()` in `pi4_el2.c`).
+
+Pumila's notes say some of its page-table debugging was done with GPL sources open, and upstream asked for such
+parts to be rewritten before a merge. This file stays in the fork until that is settled.
+
 ## The EL2 probe
 
 `boot/pi4_probe.c` runs where the EL2 stub will run and prints what that stub relies on: the exception level, the CPU,
