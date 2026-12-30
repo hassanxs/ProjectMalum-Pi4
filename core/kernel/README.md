@@ -50,6 +50,35 @@ These switches do not emulate arbitrary guest LSE instructions or change guest P
 Run `python3 -m unittest discover -s tests -p 'test_armv8_shim.py'` with clang, ld.lld and
 qemu-system-aarch64, and repeat with `test_xlate.py` for the opcode tests.
 
+### The Cortex-A72 (`--cpu cortex-a72`)
+
+The Raspberry Pi 4's Cortex-A72 is ARMv8.0 with CRC32: no LSE, LRCPC, PAN, UAO or SSBS, no Cryptography
+Extension, no FP16 or DotProd. Both scripts take `--cpu` (default `cortex-a76`, which changes nothing):
+
+```bash
+python3 core/kernel/malum_xlate.py --cpu cortex-a72      # also no_rcpc and no_pan
+python3 core/kernel/inject_el1_shim.py --cpu cortex-a72
+```
+
+- `malum_xlate.py`: `no_rcpc` as above, and `no_pan`: MSR PAN/UAO/SSBS becomes NOP, MRS PAN reads as set (bit 22,
+  which XNU asserts on context switches), MRS UAO as clear. On 26B131 that is 1,049 LDAPR and 27 PAN/UAO sites.
+- `inject_el1_shim.py`: the shim with `-mcpu=cortex-a72+nocrypto` and the three `MALUM_NO_*` definitions, the
+  fixed slots and `hw_crypt.S` for plain ARMv8.0, and a scan of everything built for LSE, LRCPC, PAN/UAO/SSBS, SB and
+  crypto encodings. Then the kernel's own LSE atomics and AES/SHA-1/SHA-256/PMULL instructions, which trap at
+  EL1, go to `v8_0_lse_el1.S`/`.c`, `v8_0_crypto.c` and `v8_0_vregs.S`, installed ahead of XNU's EL1 sync vectors
+  in 16 KiB at `V8_0_EL1_VA`. Unaligned atomics and ones on a page table that EL2 write-protects go to EL2 as
+  HVC `0x77770010`. Two kernel patches go with them: `fleh_synchronous` reads ESR, FAR and ELR from the saved
+  state (the accounting code's own atomics trap and overwrite ESR_EL1), and the EL0 entry no longer writes SCTLR
+  to turn pointer authentication on (an EL2 that traps SCTLR writes would take every one).
+
+These handlers and the scan are from Pumila's Pi 3 port (github.com/msfbeast/pumila at 065b68e, MIT); the Pi 5's
+output is byte-identical with and without `--cpu cortex-a76`. Their slot is the start of the Pi 5's kext RX
+region, so a board that uses them builds its kext above it. Not covered yet: the kernel's 8 FP16/DotProd
+instructions at EL1, a fault inside an emulated atomic on a user address, and the hot-site veneers that spare
+the busiest atomics their trap. `test_v8_0_crypto.py` compares the crypto emulation with the real instructions
+under qemu-aarch64, and `test_v8_0_lse.py` does the same for 43 LSE forms; `test_cpu_profile.py` checks the
+profiles.
+
 ## Preparing the kernelcache from a local IPSW
 
 Requires Python 3.10+. Run from the repository root.

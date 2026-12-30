@@ -1130,6 +1130,105 @@ def one_time_patches(
     ensure_rosetta_aot_supplement(kc)
 
 
+# ---- ARMv8.0 cores: the kernel's own LSE atomics and cryptography instructions ---------------------------------
+# On the Cortex-A72 (and A53) the kernel's 21,296 LSE atomics and its AES/SHA/PMULL instructions are undefined.
+# v8_0_lse_el1.* (with v8_0_crypto.c, v8_0_vregs.S) sits ahead of XNU's EL1 sync vectors and emulates them; all of it
+# is from Pumila's Pi 3 port (github.com/msfbeast/pumila, malum-xlate/pi3/pi3_el1_shim.py at 065b68e, MIT).
+# Its slot is the first 16 KiB after the shim region. Like the shim, it overwrites FairPlayIOKit's dead cipher body
+# (AppleFairplayTextCrypter::start returns false, see ensure_text_crypter_stub), which is where the Pi 5's kext RX
+# region starts (core/kext/build_malum_kext.py KEXT_RX_VA): a board that uses these handlers must build its kext
+# above V8_0_EL1_VA + V8_0_EL1_SLOT, as Pumila's moves its kext up 0x8000.
+V8_0_EL1_VA = 0xFFFFFE0008D88000
+V8_0_EL1_SLOT = 0x4000
+EL1_SP0_VECTOR_VA = 0xFFFFFE0009EC8000
+EL1_SP1_VECTOR_VA = 0xFFFFFE0009EC8200
+XNU_EL1_SP0_SYNC_VA = 0xFFFFFE0009ECD6F8
+XNU_EL1_SP1_SYNC_VA = 0xFFFFFE0009ECD968
+V8_0_EL1_SOURCES = ("v8_0_lse_el1.S", "v8_0_lse_el1.c", "v8_0_crypto.c", "v8_0_vregs.S")
+
+# fleh_dispatch64 saves ESR/FAR/ELR into the saved state (x0), then for exceptions from EL0 calls recount's
+# accounting, whose LDADDs trap on ARMv8.0 and overwrite ESR_EL1 with EC 0. The handlers after it read the registers
+# again, so an EL0 page fault reached sleh_synchronous as an undefined instruction. Read the saved copies instead.
+XNU_FLEH_SAVED_STATE_READS = (
+    (0xFFFFFE0009ECE594, 0xD5385201, 0xF9409001),  # fleh_synchronous: mrs x1, ESR_EL1  -> ldr x1, [x0, #0x120]
+    (0xFFFFFE0009ECE598, 0xD5386002, 0xF9408C02),  # fleh_synchronous: mrs x2, FAR_EL1  -> ldr x2, [x0, #0x118]
+    (0xFFFFFE0009ECE59C, 0xD538403E, 0xF940841E),  # fleh_synchronous: mrs x30, ELR_EL1 -> ldr x30, [x0, #0x108]
+    (0xFFFFFE0009ECE6E0, 0xD5385201, 0xF9409001),  # fleh_serror:      mrs x1, ESR_EL1  -> ldr x1, [x0, #0x120]
+)
+# On the way in from user space the kernel turns pointer authentication on when SCTLR_EL1 says it is off, which is
+# always so without PAC, and an EL2 that traps SCTLR writes (HCR_EL2.TVM, the shadow MMU) takes every one of them.
+# tbnz w0, #31 -> b: treat it as on. The bits do nothing on these cores.
+PAC_ENABLE = (0xFFFFFE0009ECDAE4, 0x37F80100, 0x14000008)
+
+
+def compile_v8_0_el1(work: Path) -> tuple[bytes, dict[str, int]]:
+    """The EL1 LSE and crypto handlers, linked into their slot and scanned for ARMv8.0."""
+    sub = work / "v8_0_el1"
+    sub.mkdir(parents=True, exist_ok=True)
+    script = f"""
+MEMORY {{ slot (rx) : ORIGIN = {V8_0_EL1_VA:#x}, LENGTH = {V8_0_EL1_SLOT:#x} }}
+SECTIONS {{
+  .text : {{ *(.text*) *(.rodata*) }} > slot
+  .extra : {{ *(.data*) *(.bss*) *(COMMON) }} > slot
+  /DISCARD/ : {{ *(.comment) *(.note*) *(.eh_frame*) }}
+}}
+ASSERT(SIZEOF(.extra) == 0, "the EL1 handlers must be pure .text/.rodata")
+"""
+    defsyms = {"xnu_el1_sp0_sync": XNU_EL1_SP0_SYNC_VA, "xnu_el1_sp1_sync": XNU_EL1_SP1_SYNC_VA}
+    sources = [SRC / name for name in V8_0_EL1_SOURCES]
+    flags = [f for f in _cpu["shim_cflags"] if not f.startswith("-D")]
+    if clang_tools.enabled():
+        linked = clang_tools.build(sub, sources, flags, script, defsyms)
+        code, syms = clang_tools.text_only(linked, "EL1 handlers"), linked.symbols
+    else:
+        lds, elf, binf = sub / "v8_0_el1.ld", sub / "v8_0_el1.elf", sub / "v8_0_el1.bin"
+        lds.write_text(script)
+        subprocess.run(["aarch64-linux-gnu-gcc", *flags, "-static", "-no-pie", "-Wl,--build-id=none",
+                        "-Wl,--no-warn-rwx-segments", "-Wl,-T," + str(lds),
+                        *(f"-Wl,--defsym={k}={v:#x}" for k, v in defsyms.items()), *map(str, sources), "-o", str(elf)],
+                       check=True)
+        subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", str(elf), str(binf)], check=True)
+        code = binf.read_bytes()
+        syms = {p[2]: int(p[0], 16) for p in (line.split() for line in subprocess.run(
+            ["aarch64-linux-gnu-nm", str(elf)], capture_output=True, text=True, check=True).stdout.splitlines())
+            if len(p) >= 3}
+    if not code or len(code) > V8_0_EL1_SLOT:
+        raise RuntimeError(f"EL1 handlers ({len(code)} B) don't fit in {V8_0_EL1_SLOT:#x} B")
+    scan_armv8_0_only(code, V8_0_EL1_VA, "EL1 handlers")
+    return code, syms
+
+
+def ensure_v8_0_el1(kc: bytearray, code: bytes, syms: dict[str, int], *, allow_already_patched: bool = False) -> bool:
+    """Install the handlers and point XNU's EL1 sync vectors at them; return True if this call patched."""
+    lo, hi = V8_0_EL1_VA, V8_0_EL1_VA + V8_0_EL1_SLOT
+    patched = False
+    for vec_va, xnu in ((EL1_SP0_VECTOR_VA, XNU_EL1_SP0_SYNC_VA), (EL1_SP1_VECTOR_VA, XNU_EL1_SP1_SYNC_VA)):
+        got = rd32(kc, vec_va)
+        target = branch_target(vec_va, got)
+        if got == enc_b(vec_va, xnu):
+            patched = True
+        elif not (allow_already_patched and target is not None and lo <= target < hi):
+            raise RuntimeError(f"unexpected EL1 sync vector @ {vec_va:#x}: {got:#010x}")
+    kc[off(lo):off(hi)] = code + struct.pack("<I", NOP_INSN) * ((V8_0_EL1_SLOT - len(code)) // 4)
+    wr32(kc, EL1_SP0_VECTOR_VA, enc_b(EL1_SP0_VECTOR_VA, syms["malum_lse_el1_sp0_entry"]))
+    wr32(kc, EL1_SP1_VECTOR_VA, enc_b(EL1_SP1_VECTOR_VA, syms["malum_lse_el1_sp1_entry"]))
+    return patched
+
+
+def ensure_v8_0_kernel_patches(kc: bytearray, *, allow_already_patched: bool = False) -> int:
+    """The fleh saved-state reads and PAC_ENABLE; returns how many words changed."""
+    sites = (*XNU_FLEH_SAVED_STATE_READS, PAC_ENABLE)
+    for va, orig, new in sites:
+        got = rd32(kc, va)
+        if got != orig and not (allow_already_patched and got == new):
+            raise RuntimeError(f"unexpected instruction @ {va:#x}: {got:#010x} != {orig:#010x}")
+    changed = 0
+    for va, _, new in sites:
+        changed += rd32(kc, va) != new
+        wr32(kc, va, new)
+    return changed
+
+
 def build_parser() -> argparse.ArgumentParser:
     work_default = Path(os.environ.get("MALUM_WORK_DIR", "build/work"))
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -1226,6 +1325,15 @@ def main(argv: list[str] | None = None) -> None:
     aes_new = ensure_image4_no_aes(kc, allow_already_patched=args.reinject)
     print(f"[EL1-SHIM] AppleImage4 nonces without IOAESAccelerator @ {IMAGE4_NO_AES_VA:#x}: ENOSYS, "
           f"{'newly patched' if aes_new else 'already patched'}")
+
+    if _cpu["v8_0"]:
+        v8_code, v8_syms = compile_v8_0_el1(args.work_dir)
+        v8_new = ensure_v8_0_el1(kc, v8_code, v8_syms, allow_already_patched=args.reinject)
+        print(f"[EL1-SHIM] ARMv8.0 LSE and crypto at EL1: {len(v8_code)} B @ {V8_0_EL1_VA:#x}, EL1 sync vectors "
+              f"{'newly patched' if v8_new else 'already patched'}")
+        n = ensure_v8_0_kernel_patches(kc, allow_already_patched=args.reinject)
+        print(f"[EL1-SHIM] ARMv8.0 fleh saved-state reads and PAC_ENABLE: {n} of "
+              f"{len(XNU_FLEH_SAVED_STATE_READS) + 1} words newly patched")
 
     tmp = args.kc_out.with_name(args.kc_out.name + ".tmp")
     tmp.write_bytes(kc)
