@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Packs Apple's kernel for the Raspberry Pi 4: the image the firmware loads as initramfs at STAGE_PA, which the EL2
+stub copies into place before it enters the kernel.
+
+The image starts with a plan (struct pi4_plan in pi4_el2.c): magic, entry, boot_args, and what to copy where. Then
+the trust cache, the kernel, the device tree and boot_args, each at a multiple of 64 KiB. Apple's kernel is in it, so
+it must not be given to others. The steps before it (core/kernel/README.md, "The Cortex-A72"):
+
+    python3 core/kernel/malum_xlate.py --cpu cortex-a72 --out build/work/raspberry-pi-4/vma2_arm64_a72.img
+    python3 core/kernel/inject_el1_shim.py --cpu cortex-a72 --kc-in build/work/raspberry-pi-4/vma2_arm64_a72.img \\
+        --kc-out build/work/raspberry-pi-4/vma2_arm64_a72_e.img
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import struct
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import pi4_boot_data as data  # noqa: E402
+from extract_ipsw import unwrap_im4p  # noqa: E402  (core/kernel, on the path through pi4_boot_data)
+
+DEVICE_TREE = Path(os.environ.get("MALUM_DOWNLOADS_DIR", "build/downloads/macos27-27.2.1-26B131")) / "DeviceTree.vma2macosap.bin"
+WORK = Path("build/work/raspberry-pi-4")
+PLAN, PLAN_MAGIC = struct.Struct("<IIQQ"), 0x4D344950  # "PI4M"
+COPY, MOST_COPIES = struct.Struct("<QQQ"), 6
+ALIGN = 0x1_0000
+KERNEL_BYTES = 81_674_240  # vma2_arm64.img of 26B131
+
+
+class PackError(ValueError):
+    pass
+
+
+def trustcache(raw: bytes | None) -> bytes:
+    """The programs the kernel lets run, as iBoot passes them: a table of one list; without a RAM disk an empty list.
+    As the RK3588's rk3588_pack.py does it."""
+    if raw is None:
+        raw = struct.pack("<I16sI", 1, bytes(16), 0)
+    if raw[:1] == b"\x30":  # as it comes from Apple
+        raw = unwrap_im4p(raw)
+    if len(raw) < 24 or struct.unpack_from("<I", raw)[0] not in (1, 2):
+        raise PackError("not a trust cache of version 1 or 2")
+    return struct.pack("<II", 1, 8) + raw
+
+
+def make_image(kernel: bytes, stock_tree: bytes, ramdisk: bytes = b"", trusted: bytes | None = None,
+               extra_args: str = "") -> bytes:
+    data.check_layout(len(ramdisk))
+    if len(kernel) < KERNEL_BYTES:
+        raise PackError(f"the kernel has {len(kernel)} bytes, macOS 27.2.1 (26B131) at least {KERNEL_BYTES}")
+    trust = trustcache(trusted)
+    if data.TC_PA + len(trust) > data.KC_PA:
+        raise PackError("the trust cache runs into the kernel")
+    if data.KC_PA + len(kernel) > data.DT_PA:
+        raise PackError("the kernel runs into the device tree")
+    tree = data.device_tree(stock_tree, len(trust), len(ramdisk))
+    args = data.boot_args(len(tree), len(ramdisk), extra_args)
+    pieces = [(data.TC_PA, trust), (data.KC_PA, kernel), (data.DT_PA, tree), (data.BA_PA, args)]
+    if ramdisk:
+        pieces.append((data.RD_PA, ramdisk))
+    head = PLAN.size + MOST_COPIES * COPY.size
+    image, copies = bytearray(ALIGN), []
+    for dest, content in pieces:
+        offset = len(image)
+        image += content + bytes(-len(content) % ALIGN)
+        copies.append(COPY.pack(dest, offset, len(content)))
+    image[:head] = PLAN.pack(PLAN_MAGIC, len(copies), data.kernel_entry(), data.BA_PA) + b"".join(copies) + bytes(
+        (MOST_COPIES - len(copies)) * COPY.size)
+    if data.STAGE_PA + len(image) > data.STAGE_END:
+        raise PackError(f"the image ({len(image):#x} bytes) doesn't fit between {data.STAGE_PA:#x} and {data.STAGE_END:#x}")
+    return bytes(image)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--kernel", type=Path, default=WORK / "vma2_arm64_a72_e.img")
+    ap.add_argument("--device-tree", type=Path, default=DEVICE_TREE)
+    ap.add_argument("--ramdisk", type=Path, help="Apple's RAM disk, for a shell. Without it the kernel waits for a disk")
+    ap.add_argument("--trustcache", type=Path, help="the RAM disk's, as Apple gives it")
+    ap.add_argument("--extra-args", default="", help="more boot-args")
+    ap.add_argument("--out", type=Path, default=WORK / "pi4_malum.img")
+    ap.add_argument("--mem-size", type=lambda v: int(v, 0), default=data.MEM_SIZE,
+                    help=f"RAM for the kernel from {data.PHYS_BASE:#x} (default {data.MEM_SIZE:#x}; QEMU's raspi4b has "
+                         "2 GiB: 0x3c000000)")
+    args = ap.parse_args(argv)
+    data.MEM_SIZE = args.mem_size
+    if (args.ramdisk is None) != (args.trustcache is None):
+        ap.error("--ramdisk and --trustcache belong together")
+    image = make_image(args.kernel.read_bytes(), args.device_tree.read_bytes(),
+                       args.ramdisk.read_bytes() if args.ramdisk else b"",
+                       args.trustcache.read_bytes() if args.trustcache else None, args.extra_args)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = args.out.with_name(args.out.name + ".tmp")
+    tmp.write_bytes(image)
+    os.replace(tmp, args.out)
+    print(f"{args.out}: {len(image):,} bytes, loaded at {data.STAGE_PA:#x}; kernel entry {data.kernel_entry():#x}, "
+          f"boot_args {data.BA_PA:#x}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

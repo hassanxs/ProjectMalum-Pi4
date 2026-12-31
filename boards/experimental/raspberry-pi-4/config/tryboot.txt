@@ -4,6 +4,8 @@
 # from the partition's root, or it applies no overlay and the PL011 stays on Bluetooth's pins (tried 2026-12-31).
 # The firmware's own armstub starts the image at EL2, with the device tree's address in x0.
 kernel=malum/pi4_el2.img
+# Apple's kernel, packed by boot/pack_pi4.py; without this line the stub runs its EL1 test.
+initramfs malum/pi4_malum.img 0x10000000
 kernel_address=0x80000
 arm_64bit=1
 os_check=0

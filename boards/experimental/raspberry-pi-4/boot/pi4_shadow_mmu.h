@@ -30,6 +30,8 @@
 #define PI4_GUEST_RAM_BASE  0x0C000000ULL
 #define PI4_GUEST_PT_END    0xFC000000ULL
 #define PI4_MMIO_BASE       0xFC000000ULL
+#define PI4_UART_PA         0xFE201000ULL /* PL011: read-only in stage 2 with PI4_TRAP_UART */
+#define PI4_GICC_PA         0xFF842000ULL /* GIC-400 CPU interface, first page: no access in stage 2, EL2 does it */
 #define PI4_LOW_RAM_END     0x3B400000ULL
 #define PI4_DRAM_END        0x200000000ULL /* 8 GiB */
 

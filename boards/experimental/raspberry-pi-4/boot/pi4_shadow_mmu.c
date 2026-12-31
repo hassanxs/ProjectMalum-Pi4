@@ -31,6 +31,8 @@
 #define S2_L2_PA       0x01001000ULL /* four, for 0..4 GiB */
 #define EL2_L1_PA      0x01005000ULL
 #define EL2_L2_PA      0x01006000ULL /* four, for 0..4 GiB */
+#define S2_MMIO_L3_PA  0x0100a000ULL /* Pi 4: stage-2 4 KiB pages for the 2 MiB around the PL011 */
+#define S2_GIC_L3_PA   0x0100b000ULL /* Pi 4: and for the 2 MiB around the GIC-400 */
 #define S2_L3_BASE     0x01010000ULL
 #define S2_L3_PAGES    ((uint32_t)(PI4_GUEST_PT_END >> 21))
 #define PT_META_PA     0x01800000ULL
@@ -416,6 +418,18 @@ static void register_guest_pt(uint64_t pt_pa, uint8_t role, uint8_t root_slot, u
             ++pi4_stats.cpu[cpu_index()].faults;
             uart_puts_raw("[SHADOW-MMU] PAGE TABLE LINKED AT TWO ADDRESSES! pa=");
             uart_hex_raw(pt_pa);
+            uart_puts_raw(" role="); /* Pi 4: what was asked, and what was recorded */
+            uart_hex_raw(role);
+            uart_puts_raw(" va_hi36=");
+            uart_hex_raw(va_hi36);
+            uart_puts_raw(" had role=");
+            uart_hex_raw(m->role);
+            uart_puts_raw(" va_hi36=");
+            uart_hex_raw(m->va_hi36);
+            uart_puts_raw(" root slot=");
+            uart_hex_raw(root_slot);
+            uart_puts_raw(" guest root=");
+            uart_hex_raw(g_roots[root_slot].guest_pa);
             uart_puts_raw("\n");
             pi3_halt();
         }
@@ -656,6 +670,31 @@ void shadow_mmu_init(void) {
         for (uint32_t b = 0; b < 512u; ++b) {
             const uint64_t base = ((uint64_t)g << 30) | ((uint64_t)b << 21);
             if (base >= PI4_GUEST_PT_END) {
+                if (base == (PI4_GICC_PA & ~0x1fffffULL)) {
+                    /* Pi 4: the GIC CPU interface's first page (IAR, EOIR, ...) traps on every access (S2AP 0), so EL2
+                     * sees each interrupt the kernel takes (pi4_el2.c, gicc_trap): it keeps the watchdog fed while
+                     * the kernel works without other traps, and samples where it was interrupted. */
+                    uint64_t *pt = (uint64_t *)S2_GIC_L3_PA;
+                    for (uint32_t p = 0; p < 512u; ++p) {
+                        const uint64_t pa = base | ((uint64_t)p << 12);
+                        pt[p] = pa | S2_DEVICE | S2AP(pa == PI4_GICC_PA ? 0 : 3) | 3ULL;
+                    }
+                    l2[b] = S2_GIC_L3_PA | 3ULL;
+                    continue;
+                }
+#ifdef PI4_TRAP_UART
+                if (base == (PI4_UART_PA & ~0x1fffffULL)) {
+                    /* Pi 4: the 2 MiB around the PL011 in 4 KiB pages, its page read-only, so EL2 sees every write
+                     * the guest makes to it (pi4_el2.c, uart_write_trap) and reads stay direct. */
+                    uint64_t *pt = (uint64_t *)S2_MMIO_L3_PA;
+                    for (uint32_t p = 0; p < 512u; ++p) {
+                        const uint64_t pa = base | ((uint64_t)p << 12);
+                        pt[p] = pa | S2_DEVICE | S2AP(pa == PI4_UART_PA ? 0 : 3) | 3ULL;
+                    }
+                    l2[b] = S2_MMIO_L3_PA | 3ULL;
+                    continue;
+                }
+#endif
                 l2[b] = base | S2_DEVICE | S2AP(3) | 1ULL;
                 continue;
             }

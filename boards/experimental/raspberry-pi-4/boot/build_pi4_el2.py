@@ -6,6 +6,7 @@ The image is build/work/raspberry-pi-4/pi4_el2.img. On the board it goes into ma
 once through tryboot (README.md in the folder above). It holds none of Apple's files.
 """
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,8 @@ ROOT = HERE.parents[3]
 OUT = ROOT / "build/work/raspberry-pi-4"
 SOURCES = ["pi4_el2.S", "pi4_el2.c", "pi4_shadow_mmu.c", "pi4_el1_payload.S"]
 EL1_SOURCES = ["pi4_el1_test.S", "pi4_el1_test.c"]
-CFLAGS = ["-ffreestanding", "-nostdlib", "-nostartfiles", "-mgeneral-regs-only", "-mcpu=cortex-a72+nocrypto",
+CFLAGS = [*(["-DPI4_TRAP_WFE"] if os.environ.get("PI4_TRAP_WFE") else []),
+          *(["-DPI4_TRAP_UART"] if os.environ.get("PI4_TRAP_UART") else []), "-ffreestanding", "-nostdlib", "-nostartfiles", "-mgeneral-regs-only", "-mcpu=cortex-a72+nocrypto",
           "-O2", "-fno-pie", "-no-pie", "-fno-stack-protector", "-Wall", "-Wextra", "-Werror",
           "-Wl,--build-id=none", "-Wl,--no-warn-rwx-segments"]
 

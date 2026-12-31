@@ -73,7 +73,22 @@ static int crypto_emulate(LseFrame *f, uint32_t w) {
     return done != 0u;
 }
 
+/* The emulation runs at EL1 and doesn't reach EL2, so a hypervisor that watches the guest by its traps can't tell a
+ * kernel busy with emulated instructions (the key store's crypto, minutes of it) from a hung one. Now and then, in
+ * one 65,536-tick window of the counter out of 1,024, say so: HVC 0x77770022 does nothing else. */
+static inline void say_alive(void) {
+#ifdef MALUM_V8_0_NO_ALIVE /* tests/test_v8_0_lse.py runs this in a Linux process, where HVC is undefined */
+    return;
+#endif
+    uint64_t now;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+    if (((now >> 16) & 0x3ffu) != 0u) return;
+    register uint64_t x0 __asm__("x0") = 0x77770022ULL;
+    __asm__ volatile("hvc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
+}
+
 int malum_el1_lse_emulate(LseFrame *f) {
+    say_alive();
     uint32_t w = *(const volatile uint32_t *)f->elr;
     uint32_t sz = (w >> 30) & 3u;
     uint32_t bytes = 1u << sz;

@@ -30,7 +30,11 @@
 #define MAX_CPUS 4
 
 #define HCR_VM    (1ULL << 0)
+#define HCR_IMO   (1ULL << 4)
+#define HCR_SWIO  (1ULL << 1)
 #define HCR_DC    (1ULL << 12)
+#define HCR_TWI   (1ULL << 13)
+#define HCR_TWE   (1ULL << 14)
 #define HCR_TID3  (1ULL << 18)
 #define HCR_TSC   (1ULL << 19)
 #define HCR_TIDCP (1ULL << 20)
@@ -38,7 +42,13 @@
 #define HCR_TVM   (1ULL << 26)
 #define HCR_RW    (1ULL << 31)
 
-#define GUEST_ENTRY_PA 0x40000000ULL /* the EL1 test now, Apple's kernel later */
+#define GUEST_ENTRY_PA 0x40000000ULL /* the EL1 test, when no kernel was loaded */
+/* What pack_pi4.py makes and the firmware loads as initramfs: a plan, then the pieces. */
+#define STAGE_PA   0x10000000ULL
+#define PLAN_MAGIC 0x4D344950u /* "PI4M" */
+#define PLAN_MOST  6u
+struct pi4_copy { uint64_t dest, offset, bytes; };
+struct pi4_plan { uint32_t magic, count; uint64_t entry, boot_args; struct pi4_copy copy[PLAN_MOST]; };
 #define MALUM_HVC_PT_ATOMIC 0x77770010ULL /* an atomic on a page table (shadow_mmu_lse_hvc) */
 #define MALUM_HVC_REFETCH   0x77770001ULL /* EL0_UNHANDLED; the shim's lookup reports too */
 /* The Pi 4 stub's own: the shadow MMU's counters, for tests. x1 = roots built, x2 = evictions, x3 = root loads,
@@ -120,6 +130,7 @@ static _Noreturn void system_reset(void) {
 static inline uint64_t current_cpu(void) { return SYSREG(mpidr_el1) & 0xffULL; }
 
 static uint32_t g_hvc_logs, g_sysreg_logs;
+static uint64_t g_alive;
 
 static void el2_setup_cpu(uint64_t cpu) {
     uint64_t midr = SYSREG(midr_el1);
@@ -128,9 +139,20 @@ static void el2_setup_cpu(uint64_t cpu) {
      * the guest's accesses cacheable until it turns its MMU on, so EL2's cacheable view of its page tables stays
      * current; the shadow MMU clears it then. WFI and WFE are not trapped: EL1 takes the GIC-400's interrupts
      * itself (IMO = 0), the Pi 3's software interrupt controller isn't needed. */
-    uint64_t hcr = HCR_RW | HCR_VM | HCR_TVM | HCR_TTLB | HCR_TID3 | HCR_TIDCP | HCR_TSC | HCR_DC;
+    /* SWIO: the guest's DC ISW cleans as well, so it can't drop lines EL2 or the guest still needs. */
+    /* TWI: an idle kernel waits in WFI without any other trap, and the watchdog, fed by traps, restarted a healthy
+     * kernel on the board after 15 quiet seconds. A trapped WFI feeds it and waits here instead (el2_handle_sync). */
+    /* TWE: WFE returns at once, as in QEMU. XNU's serial output waits for the PL011 in a WFE loop with interrupts
+     * masked (serial_init+0xa8c); on the board that WFE slept for good once the transmit FIFO was full, and the event
+     * stream below didn't wake it. With WFE trapped the loop polls and the kernel goes on. */
+    uint64_t hcr = HCR_RW | HCR_VM | HCR_SWIO | HCR_TVM | HCR_TTLB | HCR_TID3 | HCR_TIDCP | HCR_TSC | HCR_DC | HCR_TWI |
+                   HCR_TWE;
     __asm__ volatile("msr hcr_el2, %0" ::"r"(hcr));
-    __asm__ volatile("msr cnthctl_el2, %0" ::"r"(3ULL)); /* EL1 may use the physical counter and timer */
+    /* EL1 may use the physical counter and timer (bits 0, 1). And an event stream (EVNTEN, bit 2) from bit 9 of the
+     * counter (EVNTI, bits 7:4): a wake-up event every 1,024 ticks, 43 us at 24 MHz. XNU's serial code waits for the
+     * PL011's transmit FIFO in a WFE loop with interrupts masked; on the board nothing else woke it once the FIFO was
+     * full (seen at serial_init+0xa8c, 2.8 s into the boot). QEMU's WFE returns at once and never showed it. */
+    __asm__ volatile("msr cnthctl_el2, %0" ::"r"(3ULL | (1ULL << 2) | (9ULL << 4)));
     __asm__ volatile("msr cntvoff_el2, %0" ::"r"(0ULL));
     __asm__ volatile("msr cptr_el2, %0" ::"r"(0x33ffULL)); /* no FP/SIMD traps */
     /* Reset leaves these unknown and the OS lock on, which would mask the software steps the shadow MMU uses. */
@@ -202,7 +224,16 @@ static void handle_call(TrapFrame *tf) {
         uart_flush();
         for (;;) __asm__ volatile("wfe");
     case MALUM_HVC_TIMER_RELAY_ACK:
+    case 0x77770008ULL: /* the shim's SPI relay: interrupts reach EL1 directly here */
         tf->x[0] = 0ULL; /* there is no relay on this board yet */
+        break;
+    case 0x77770022ULL: /* "alive" from the EL1 emulation of LSE and crypto (v8_0_lse_el1.c): fed the watchdog */
+        ++g_alive;
+        tf->x[0] = 0ULL;
+        break;
+    case 0x77770020ULL: /* the shim's IRQ statistics: native mode, nothing relayed */
+        tf->x[0] = 0ULL;
+        tf->x[1] = tf->x[2] = tf->x[3] = 0ULL;
         break;
     case MALUM_HVC_BREADCRUMB:
         uart_puts("[BREADCRUMB] id=");
@@ -215,6 +246,11 @@ static void handle_call(TrapFrame *tf) {
         tf->x[0] = 0ULL;
         break;
     default:
+        if ((fid & 0xffff0000ULL) == 0xc1000000ULL) {
+            /* Apple's own hypervisor calls of its virtual machine: the Pi 5's stub answers all of them with 0. */
+            tf->x[0] = 0ULL;
+            break;
+        }
         if (g_hvc_logs < 8u) {
             g_hvc_logs++;
             uart_puts("[PI4-EL2] HVC/SMC fid=");
@@ -245,11 +281,191 @@ static uint64_t s2_fault_hpfar(uint64_t esr, uint64_t far) {
     return (par & 0x0000fffffffff000ULL) >> 8;
 }
 
+/* Heartbeat for board runs: counts of traps by kind, printed now and then, so a log shows whether the kernel idles
+ * (WFI), works (stage-2 faults, system registers) or went quiet. */
+static uint64_t g_traps, g_wfi, g_wfe, g_s2, g_sys, g_hvc;
+
+static void heartbeat(void) {
+    uart_puts("[PI4-EL2] traps ");
+    uart_hex(g_traps);
+    uart_puts(" wfi ");
+    uart_hex(g_wfi);
+    uart_puts(" wfe ");
+    uart_hex(g_wfe);
+    uart_puts(" s2 ");
+    uart_hex(g_s2);
+    uart_puts(" sys ");
+    uart_hex(g_sys);
+    uart_puts(" hvc ");
+    uart_hex(g_hvc);
+    uart_puts(" alive ");
+    uart_hex(g_alive);
+    uart_puts(" cntvct ");
+    uart_hex(SYSREG(cntvct_el0));
+    uart_puts(" cntv_ctl ");
+    uart_hex(SYSREG(cntv_ctl_el0));
+    uart_puts(" isr ");
+    uart_hex(SYSREG(isr_el1));
+    uart_puts("\n");
+}
+
+/* The guest's accesses to the GIC CPU interface's first page, which stage 2 hides: done here on the real one. Each
+ * interrupt the kernel acknowledges (a read of IAR, 0x0c) is counted, and every 64th prints where the kernel was when
+ * it came: ELR_EL1, which the kernel's vector saved and hasn't changed yet. Returns 0 without a syndrome. */
+static uint64_t g_irqs;
+
+static int gicc_trap(TrapFrame *tf, uint64_t esr, uint64_t offset) {
+    if (!((esr >> 24) & 1u)) return 0;
+    const uint32_t srt = (uint32_t)((esr >> 16) & 31u), wnr = (uint32_t)((esr >> 6) & 1u);
+    if (wnr) {
+        wr32(PI4_GICC_BASE + offset, (uint32_t)(srt < 31u ? tf->x[srt] : 0u));
+    } else {
+        const uint32_t v = rd32(PI4_GICC_BASE + offset);
+        if (srt < 31u) tf->x[srt] = v;
+        if (offset == 0x0cu && (v & 0x3ffu) < 1020u && !(++g_irqs & 4095u)) {
+            uart_puts("[PI4-EL2] irq ");
+            uart_hex(g_irqs);
+            uart_puts(" intid ");
+            uart_hex(v & 0x3ffu);
+            uart_puts(" interrupted at ");
+            uart_hex(SYSREG(elr_el1));
+            uart_puts(" spsr ");
+            uart_hex(SYSREG(spsr_el1));
+            uart_puts("\n");
+        }
+    }
+    tf->elr += 4;
+    return 1;
+}
+
+/* The guest's writes to the PL011 (stage 2 has its page read-only). The data register and the rest pass through, with
+ * three exceptions: CR (0x30) loses CTS and RTS flow control (bits 15, 14), whose lines aren't wired on the Pi 4, and
+ * IBRD/FBRD (0x24, 0x28) are dropped, so the firmware's 115200 baud stays whatever clock the kernel assumes. The first
+ * configuration writes are printed. Returns 0 if the access has no syndrome. */
+static int uart_write_trap(TrapFrame *tf, uint64_t esr, uint64_t offset) {
+    static uint32_t logs;
+    if (!((esr >> 24) & 1u)) return 0; /* need ISV */
+    const uint32_t srt = (uint32_t)((esr >> 16) & 31u);
+    if (!((esr >> 6) & 1u)) { /* a read (with PI4_TRAP_UART the page has no access at all) */
+        static uint64_t last_elr, same;
+        const uint32_t v = rd32(PI4_UART_BASE + offset);
+        if (srt < 31u) tf->x[srt] = v;
+        same = tf->elr == last_elr ? same + 1 : 0;
+        last_elr = tf->elr;
+        if (same == (1u << 20) || same == (1u << 22)) {
+            uart_puts("[PI4-EL2] guest polls PL011 +");
+            uart_hex(offset);
+            uart_puts(" at ");
+            uart_hex(tf->elr);
+            uart_puts(": FR ");
+            uart_hex(rd32(PI4_UART_BASE + 0x18));
+            uart_puts(" CR ");
+            uart_hex(rd32(PI4_UART_BASE + 0x30));
+            uart_puts(" LCRH ");
+            uart_hex(rd32(PI4_UART_BASE + 0x2c));
+            uart_puts(" IBRD ");
+            uart_hex(rd32(PI4_UART_BASE + 0x24));
+            uart_puts(" FBRD ");
+            uart_hex(rd32(PI4_UART_BASE + 0x28));
+            uart_puts(" RIS ");
+            uart_hex(rd32(PI4_UART_BASE + 0x3c));
+            uart_puts(" DMACR ");
+            uart_hex(rd32(PI4_UART_BASE + 0x48));
+            uart_puts("\n");
+        }
+        tf->elr += 4;
+        return 1;
+    }
+    uint32_t value = (uint32_t)(srt < 31u ? tf->x[srt] : 0u);
+    if (offset != 0x00u && logs < 24u) {
+        ++logs;
+        uart_flush();
+        uart_puts("[PI4-EL2] guest PL011 write +");
+        uart_hex(offset);
+        uart_puts(" = ");
+        uart_hex(value);
+        uart_puts("\n");
+    }
+    tf->elr += 4;
+    if (offset == 0x24u || offset == 0x28u) return 1;
+    if (offset == 0x30u) value &= ~((1u << 15) | (1u << 14));
+    wr32(PI4_UART_BASE + offset, value);
+    return 1;
+}
+
 void el2_handle_sync(TrapFrame *tf) {
+    /* The guest still traps here, so it is running: the watchdog gets its 15 s again. A kernel that hangs, or waits
+     * without trapping, has the board restart into its normal system. */
+    watchdog_set(15u << 16);
     const uint64_t esr = SYSREG(esr_el2);
     const uint32_t ec = (uint32_t)((esr >> 26) & 0x3f);
     const uint32_t iss = (uint32_t)(esr & 0x1ffffff);
 
+    ++g_traps;
+    if (ec == 0x01u && (iss & 1u)) ++g_wfe;
+    else if (ec == 0x01u) ++g_wfi;
+    else if (ec == 0x24u) ++g_s2;
+    else if (ec == 0x18u) ++g_sys;
+    else if (ec == 0x16u || ec == 0x17u) ++g_hvc;
+    if ((ec == 0x01u && !(iss & 1u) && !(g_wfi & 0xffffu)) || !(g_traps & 0xfffffu) ||
+        ((ec == 0x16u) && tf->x[0] == 0x77770022ULL && !(g_alive & 63u)))
+        heartbeat();
+    if (ec == 0x01u && (iss & 1u)) { /* WFE: a spurious wake is allowed (see el2_setup_cpu) */
+#ifdef PI4_TRAP_WFE /* diagnostics: report where every 4,096th one waits */
+        static uint64_t wfe;
+        if (!(++wfe & 4095u)) {
+            uart_puts("[PI4-EL2] WFE ");
+            uart_hex(wfe);
+            uart_puts(" at ");
+            uart_hex(tf->elr);
+            uart_puts(" lr ");
+            uart_hex(tf->x[30]);
+            uart_puts(" PL011 FR ");
+            uart_hex(rd32(PI4_UART_BASE + 0x18));
+            uart_puts(" CR ");
+            uart_hex(rd32(PI4_UART_BASE + 0x30));
+            uart_puts(" LCRH ");
+            uart_hex(rd32(PI4_UART_BASE + 0x2c));
+            uart_puts(" IMSC ");
+            uart_hex(rd32(PI4_UART_BASE + 0x38));
+            uart_puts(" IBRD ");
+            uart_hex(rd32(PI4_UART_BASE + 0x24));
+            uart_puts("\n");
+            if (wfe == 4096u) { /* once: the serial driver's structure that the loop walks (x21) */
+                uart_puts("[PI4-EL2] x19 ");
+                uart_hex(tf->x[19]);
+                uart_puts(" x21 ");
+                uart_hex(tf->x[21]);
+                const uint64_t saved = SYSREG(par_el1);
+                __asm__ volatile("at s1e1r, %0\nisb" ::"r"(tf->x[21]) : "memory");
+                const uint64_t par = SYSREG(par_el1);
+                __asm__ volatile("msr par_el1, %0" ::"r"(saved));
+                if (!(par & 1)) {
+                    const volatile uint64_t *q = (const volatile uint64_t *)((par & 0x0000fffffffff000ULL) | (tf->x[21] & 0xfffULL));
+                    for (uint32_t i = 0; i < 10u; ++i) {
+                        uart_puts(" ");
+                        uart_hex(q[i]);
+                    }
+                }
+                uart_puts("\n");
+            }
+        }
+#endif
+        tf->elr += 4;
+        return;
+    }
+    if (ec == 0x01u && !(iss & 1u)) {
+        /* WFI. The watchdog was fed above. A WFI here doesn't wake for an interrupt routed to EL1 (IMO = 0): on the
+         * board the CPU slept for good the first time the kernel went idle (QEMU wakes it anyway). So route physical
+         * interrupts to EL2 while we wait: EL2 has them masked, nothing is taken here, but a pending one wakes the WFI.
+         * Then route them back, and EL1 takes it as soon as we return past its WFI. */
+        uint64_t hcr;
+        __asm__ volatile("mrs %0, hcr_el2" : "=r"(hcr));
+        __asm__ volatile("msr hcr_el2, %0\nisb\ndsb sy\nwfi\nmsr hcr_el2, %1\nisb"
+                         ::"r"(hcr | HCR_IMO), "r"(hcr) : "memory");
+        tf->elr += 4;
+        return;
+    }
     if (ec == 0x24u) {
         const uint64_t far = SYSREG(far_el2), hpfar = s2_fault_hpfar(esr, far);
         /* A guest stuck on one access shows itself once, instead of a silent hang. */
@@ -271,6 +487,22 @@ void el2_handle_sync(TrapFrame *tf) {
         }
         if (hpfar == 0) return; /* address unknown: let the guest retry */
         if (shadow_mmu_handle_s2_dabt(tf, esr, far, hpfar)) return;
+        /* AppleVirtualPlatformARMPE probes paravirtual registers at hard-coded addresses in [0x00400000, 0x00500000),
+         * which stage 2 hides here (the stub's own memory): reads give 0, writes are dropped. As Pumila's Pi 3 stub. */
+        const uint64_t ipa = ((hpfar >> 4) << 12) | (far & 0xfffULL);
+        if ((ipa & ~0xfffULL) == PI4_GICC_PA && gicc_trap(tf, esr, ipa & 0xfffULL)) return;
+        if ((ipa & ~0xfffULL) == PI4_UART_PA && uart_write_trap(tf, esr, ipa & 0xfffULL)) return;
+        if (ipa >= 0x00400000ULL && ipa < 0x00500000ULL) {
+            /* Without a syndrome (ISV = 0, e.g. a load pair) the destination keeps its value, as on the Pi 3. */
+            const uint32_t isv = (uint32_t)((esr >> 24) & 1u);
+            const uint32_t srt = (uint32_t)((esr >> 16) & 31u), wnr = (uint32_t)((esr >> 6) & 1u);
+            if (isv && !wnr && srt < 31u) tf->x[srt] = 0ULL;
+            tf->elr += 4;
+            return;
+        }
+        uart_puts("[PI4-EL2] stage-2 fault at IPA ");
+        uart_hex(ipa);
+        uart_puts("\n");
     }
     if (ec == 0x32u && shadow_mmu_handle_step(tf)) return;
     if (ec == 0x16u || ec == 0x17u) { /* HVC, SMC */
@@ -331,6 +563,66 @@ static uint32_t fdt_be32(uint64_t addr) {
     return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
 }
 
+/* Copy a plan's pieces into the kernel's memory (EL2's MMU is on, so through the cache), clean them to the point of
+ * coherency and drop stale instructions. The plan's magic is erased: RAM keeps it across a watchdog reset, and a start
+ * without a new image must not find the old one. Returns the plan, or 0 if there is none. */
+static const struct pi4_plan *load_plan(void) {
+    volatile struct pi4_plan *plan = (volatile struct pi4_plan *)STAGE_PA;
+    if (plan->magic != PLAN_MAGIC || plan->count == 0 || plan->count > PLAN_MOST) return 0;
+    static struct pi4_plan copy;
+    copy.magic = plan->magic;
+    copy.count = plan->count;
+    copy.entry = plan->entry;
+    copy.boot_args = plan->boot_args;
+    for (uint32_t i = 0; i < copy.count; ++i) {
+        copy.copy[i].dest = plan->copy[i].dest;
+        copy.copy[i].offset = plan->copy[i].offset;
+        copy.copy[i].bytes = plan->copy[i].bytes;
+    }
+    /* Zero the kernel's memory first, as Apple's hypervisor hands it over: on the board it held what Linux left, and
+     * the kernel built page tables from it that pointed at address 0 (QEMU, which starts with zeroed RAM, never
+     * showed it). boot_args, the plan's last piece but one, says where it is: physBase at +0x10, memSize at +0x18. */
+    const struct pi4_copy *ba = 0;
+    for (uint32_t i = 0; i < copy.count; ++i)
+        if (copy.copy[i].dest == copy.boot_args) ba = &copy.copy[i];
+    if (ba) {
+        const uint64_t phys = *(const volatile uint64_t *)(STAGE_PA + ba->offset + 0x10);
+        const uint64_t size = *(const volatile uint64_t *)(STAGE_PA + ba->offset + 0x18);
+        uint64_t dczid;
+        __asm__ volatile("mrs %0, dczid_el0" : "=r"(dczid));
+        const uint64_t block = 4ULL << (dczid & 15);
+        uart_puts("[PI4-EL2]   zero ");
+        uart_hex(size);
+        uart_puts(" bytes from ");
+        uart_hex(phys);
+        uart_puts("\n");
+        if (!(dczid & 16) && !(phys & (block - 1)) && !(size & (block - 1)))
+            for (uint64_t a = phys; a < phys + size; a += block) __asm__ volatile("dc zva, %0" ::"r"(a) : "memory");
+        else
+            for (uint64_t a = phys; a < phys + size; a += 8) *(volatile uint64_t *)a = 0;
+        watchdog_set(15u << 16);
+    }
+    for (uint32_t i = 0; i < copy.count; ++i) {
+        const struct pi4_copy *c = &copy.copy[i];
+        const uint64_t *src = (const uint64_t *)(STAGE_PA + c->offset);
+        uint64_t *dst = (uint64_t *)c->dest;
+        const uint64_t words = (c->bytes + 7u) / 8u;
+        uart_puts("[PI4-EL2]   copy ");
+        uart_hex(c->bytes);
+        uart_puts(" bytes to ");
+        uart_hex(c->dest);
+        uart_puts("\n");
+        for (uint64_t w = 0; w < words; ++w) dst[w] = src[w];
+        /* Clean and invalidate: EL2 keeps no line of the guest's memory. A clean-only line stays valid, and the
+         * kernel writes its first page tables into this image with its MMU off; EL2 then read its own stale copy
+         * (seen on the board, not in QEMU, which has no caches). */
+        for (uint64_t a = c->dest & ~63ULL; a < c->dest + c->bytes; a += 64) __asm__ volatile("dc civac, %0" ::"r"(a));
+    }
+    plan->magic = 0;
+    __asm__ volatile("dc civac, %0\ndsb sy\nic iallu\ndsb sy\nisb" ::"r"(STAGE_PA) : "memory");
+    return &copy;
+}
+
 void el2_main(uint64_t dtb) {
     /* A test start must come back by itself: 15 s, the countdown's most. The EL1 test resets earlier. */
     watchdog_set(15u << 16);
@@ -356,6 +648,20 @@ void el2_main(uint64_t dtb) {
 
     shadow_mmu_init();
     uart_puts("[PI4-EL2] shadow MMU on: stage 2 and EL2's MMU, 16 KiB guest tables shadowed in 4 KiB\n");
+    const struct pi4_plan *plan = load_plan();
+    if (plan) {
+        el2_setup_cpu(0);
+        uart_puts("[PI4-EL2] entering Apple's kernel at EL1 @ ");
+        uart_hex(plan->entry);
+        uart_puts(", boot_args ");
+        uart_hex(plan->boot_args);
+        uart_puts("\n");
+        uart_flush();
+        enter_el1(plan->entry, plan->boot_args);
+    }
+    uart_puts("[PI4-EL2] no kernel image at ");
+    uart_hex(STAGE_PA);
+    uart_puts(": the EL1 test\n");
     load_guest();
     el2_setup_cpu(0);
     uart_puts("[PI4-EL2] entering the EL1 test\n");

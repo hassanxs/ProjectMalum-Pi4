@@ -24,7 +24,8 @@ class TestV80Lse(unittest.TestCase):
             objs = []
             for name in ("v8_0_lse_el1.c", "v8_0_crypto.c", "v8_0_vregs.S"):  # the emulator falls through to crypto
                 obj = Path(td) / (name + ".o")
-                flags = [] if name.endswith(".S") else ["-mgeneral-regs-only", "-mno-outline-atomics"]
+                flags = [] if name.endswith(".S") else ["-mgeneral-regs-only", "-mno-outline-atomics",
+                                                        "-DMALUM_V8_0_NO_ALIVE"]
                 subprocess.run([CC, *common, "-march=armv8-a", *flags, "-c", str(KERNEL / name), "-o", str(obj)],
                                check=True)
                 objs.append(str(obj))
