@@ -70,10 +70,26 @@ static inline unsigned cpu_index(void) {
 #endif
 }
 
-/* EL2 handlers run with IRQs masked. With one core the lock is never contended. */
+/* EL2 handlers run with IRQs masked. Never nest these locks, wait on another core or return to the guest while holding
+ * one. A lock held for 2 s is a bug: say so instead of hanging silently (the watchdog restarts a test start). */
 static inline void smp_lock(unsigned *lock) {
 #if PI4_CPUS > 1
-    while (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE)) __asm__ volatile("yield");
+    if (!__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE)) return;
+    uint64_t start, now;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(start));
+    for (unsigned n = 1; __atomic_load_n(lock, __ATOMIC_RELAXED) || __atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE); ++n) {
+        __asm__ volatile("yield");
+        if (n & 1023u) continue;
+        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
+        if (now - start > 48000000ULL) {
+            uart_puts_raw("[PI4-SMP] lock held for 2 s: ");
+            uart_hex_raw((uint64_t)(uintptr_t)lock);
+            uart_puts_raw(" cpu ");
+            uart_hex_raw(cpu_index());
+            uart_puts_raw("\n");
+            for (;;) __asm__ volatile("wfe");
+        }
+    }
 #else
     (void)lock;
 #endif

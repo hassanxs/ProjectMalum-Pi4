@@ -143,9 +143,15 @@ el2_unhandled:
 5:  wfe
     b    5b
 
-/* enter_el1(entry, x0 for the entry): EL1h with DAIF masked, MMU off. Does not return. */
+/* enter_el1(entry, x0 for the entry): EL1h with DAIF masked, MMU off. Does not return. The core's EL2 stack starts
+ * empty again (as _start sets it), as a core turned off by PSCI comes here from inside a trap. */
 .global enter_el1
 enter_el1:
+    mrs  x9, mpidr_el1
+    and  x9, x9, #0xff
+    ldr  x10, =0x80000
+    sub  x10, x10, x9, lsl #14
+    mov  sp, x10
     msr  elr_el2, x0
     mov  x0, #0x3c5
     msr  spsr_el2, x0

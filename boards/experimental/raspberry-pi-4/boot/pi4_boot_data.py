@@ -27,6 +27,7 @@ GICD = (0xFF84_1000, 0x1000)  # GIC-400 distributor
 GICC = (0xFF84_2000, 0x2000)  # GIC-400 CPU interface
 TIMER_HZ = 24_000_000  # the EL2 stub sets the local prescaler for it
 A72_HZ = 1_800_000_000  # only what the kernel is told; the firmware sets the clock
+CPUS = 4  # the EL2 stub starts CPUs 1-3 on PSCI CPU_ON (PI4_CPUS in build_pi4_el2.py must be as many)
 
 VIRT_BASE = 0xFFFF_FE00_06F0_4000
 KERNEL_ENTRY_VA = 0xFFFF_FE00_09ED_0480
@@ -79,7 +80,7 @@ def _remove(dt: DeviceTree, path: str) -> None:
 
 
 def device_tree(stock: bytes, trustcache_bytes: int, ramdisk_bytes: int = 0, *, board: str = "Raspberry Pi 4",
-                ram: str = "LPDDR4") -> bytes:
+                ram: str = "LPDDR4", cpus: int = CPUS) -> bytes:
     dt = DeviceTree(stock)
     dt.resolve_placeholders()
     chosen = "/device-tree/chosen"
@@ -112,15 +113,16 @@ def device_tree(stock: bytes, trustcache_bytes: int, ramdisk_bytes: int = 0, *, 
     dt.set(product, "product-description", f"{board} running Project Malum".encode() + b"\x00")
     dt.put(product, "product-soc-name", b"Broadcom BCM2711\x00")
 
-    cpu = "/device-tree/cpus/cpu0"
+    keep = [f"/device-tree/cpus/cpu{i}" for i in range(cpus)]
     for path in list(dt.children["/device-tree/cpus"]):
-        if path != cpu:
+        if path not in keep:
             _remove(dt, path)
-    dt.set(cpu, "reg", struct.pack("<I", 0))
-    dt.set(cpu, "cpu-id", struct.pack("<I", 0))
-    dt.set(cpu, "state", b"running\x00")
-    for name, hz in (("timebase-frequency", TIMER_HZ), ("fixed-frequency", TIMER_HZ), ("clock-frequency", A72_HZ)):
-        dt.set(cpu, name, struct.pack("<Q", hz))
+    for i, cpu in enumerate(keep):  # MPIDR Aff0 = i; CPU 0 runs, the others wait for PSCI CPU_ON
+        dt.set(cpu, "reg", struct.pack("<I", i))
+        dt.set(cpu, "cpu-id", struct.pack("<I", i))
+        dt.set(cpu, "state", b"running\x00" if i == 0 else b"waiting\x00")
+        for name, hz in (("timebase-frequency", TIMER_HZ), ("fixed-frequency", TIMER_HZ), ("clock-frequency", A72_HZ)):
+            dt.set(cpu, name, struct.pack("<Q", hz))
 
     # The children of arm-io count from its start, which must not be 0.
     io = "/device-tree/arm-io"
@@ -139,7 +141,8 @@ def device_tree(stock: bytes, trustcache_bytes: int, ramdisk_bytes: int = 0, *, 
 
 def boot_args(device_tree_bytes: int, ramdisk_bytes: int = 0, extra: str = "") -> bytes:
     """struct boot_args, revision 2, version 2 (xnu, pexpert/pexpert/arm64/boot.h), without a picture on the screen."""
-    line = " ".join(p for p in (BOOT_ARGS, extra.strip(), "rd=disk1s1 -s" if ramdisk_bytes else "") if p).encode()
+    line = " ".join(p for p in (BOOT_ARGS, f"cpus={CPUS}", extra.strip(), "rd=disk1s1 -s" if ramdisk_bytes else "")
+                    if p).encode()
     if len(line) > 1023:
         raise LayoutError(f"{len(line)} bytes of boot-args; there is room for 1023")
     free = (RD_PA + ramdisk_bytes + 0x3F_FFFF) & ~0x3F_FFFF  # after everything that was loaded

@@ -167,7 +167,7 @@ CPU_PROFILES = {
         # plain -O2 (27.4 KB of code); so it's 24 KB. (-Os calls libgcc's 128-bit shifts, which the shim can't link.)
         "shim_cflags": tuple(f for f in SHIM_CFLAGS if not f.startswith("-mcpu=")) + ("-finline-limit=20",)
         + ("-mcpu=cortex-a72+nocrypto", "-mno-outline-atomics", "-DMALUM_NO_LSE", "-DMALUM_NO_PAN", "-DMALUM_NO_FP16",
-           "-DMALUM_V8_0_EL0"),
+           "-DMALUM_V8_0_EL0", "-DMALUM_V8_0_SMP"),  # SMP: user atomics must be naturally aligned (Pumila's --smp)
         "slot_march": "armv8-a",
         "hw_crypt_march": "armv8-a",
         "v8_0": True,

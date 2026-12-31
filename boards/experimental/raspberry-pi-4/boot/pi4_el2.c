@@ -57,6 +57,9 @@ struct pi4_plan { uint32_t magic, count; uint64_t entry, boot_args; struct pi4_c
 
 #define PSCI_VERSION       0x84000000ULL
 #define PSCI_CPU_ON        0xc4000003ULL
+#define PSCI_CPU_ON_32     0x84000003ULL
+#define PSCI_CPU_OFF       0x84000002ULL
+#define PSCI_AFFINITY_INFO 0xc4000004ULL
 #define PSCI_SYSTEM_OFF    0x84000008ULL
 #define PSCI_SYSTEM_RESET  0x84000009ULL
 #define PSCI_FEATURES      0x8400000aULL
@@ -76,7 +79,9 @@ static inline void wr32(uintptr_t a, uint32_t v) { *(volatile uint32_t *)a = v; 
  * its own set-up) a character would never leave and the FIFO would fill for good: drop it instead. The wait for room
  * is bounded for the same reason. */
 static void uart_putc(char c) {
+#ifndef PI4_EL2_QEMU /* QEMU's PL011 resets with UARTEN clear and sends anyway */
     if ((rd32(PI4_UART_BASE + 0x30) & 0x101u) != 0x101u) return;
+#endif
     for (uint32_t n = 0; (rd32(PI4_UART_BASE + 0x18) & (1u << 5)) && n < 2000000u; ++n) {}
     wr32(PI4_UART_BASE, (uint32_t)(unsigned char)c);
 }
@@ -234,6 +239,69 @@ void el2_handle_irq(TrapFrame *tf) {
     for (;;) __asm__ volatile("wfe");
 }
 
+extern _Noreturn void enter_el1(uint64_t entry, uint64_t x0);
+
+#if PI4_CPUS > 1
+/* PSCI for CPUs 1-3. CPU_ON wakes a core from the firmware's spin table (armstub8: CPU n waits for an address at
+ * 0xd8 + 8 n) into _start, which gives it its own EL2 stack and el2_secondary_main: shadow MMU and EL2 set up like
+ * CPU 0's, then XNU's entry at EL1 with the context in x0. A core XNU turns off waits in EL2 for the next CPU_ON. From
+ * Pumila's Pi 3 port (github.com/msfbeast/pumila, malum-xlate/pi3/malum_el2_pi3.c at 065b68e, MIT). */
+enum { CPU_OFFLINE, CPU_STARTING, CPU_ONLINE };
+static struct {
+    uint64_t entry, context;
+    unsigned state, in_el2;
+} __attribute__((aligned(64))) g_handoff[PI4_CPUS];
+
+static int64_t psci_cpu_on(uint64_t mpidr, uint64_t entry, uint64_t context) {
+    const uint64_t id = mpidr & 0xffULL;
+    uart_puts("[PI4-SMP] CPU_ON ");
+    uart_hex(mpidr);
+    uart_puts(" entry ");
+    uart_hex(entry);
+    uart_puts("\n");
+    if (id >= PI4_CPUS || (mpidr & 0xffffff00ULL)) return -2; /* INVALID_PARAMETERS */
+    if (id == 0) return -4;                                    /* ALREADY_ON */
+    if (entry < 0x40000000ULL || entry >= 0xFC000000ULL || (entry & 3u)) return -9; /* INVALID_ADDRESS */
+    unsigned expected = CPU_OFFLINE;
+    if (!__atomic_compare_exchange_n(&g_handoff[id].state, &expected, CPU_STARTING, 0, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE))
+        return expected == CPU_ONLINE ? -4 : -5; /* ALREADY_ON, ON_PENDING */
+    g_handoff[id].context = context;
+    __atomic_store_n(&g_handoff[id].entry, entry, __ATOMIC_RELEASE);
+    /* The core reads its spin-table slot with its MMU off, from memory. A core that XNU turned off waits in EL2
+     * (psci_cpu_off) with its MMU on and sees the entry through the cache; SEV wakes either. */
+    __asm__ volatile("dc civac, %0\ndsb sy" ::"r"(&g_handoff[id]) : "memory");
+    if (!__atomic_load_n(&g_handoff[id].in_el2, __ATOMIC_ACQUIRE))
+        __asm__ volatile("str %0, [%1]\ndc civac, %1\ndsb sy" ::"r"(0x80000ULL), "r"(0xd8UL + 8u * id) : "memory");
+    __asm__ volatile("sev");
+    return 0;
+}
+
+static _Noreturn void secondary_enter(uint64_t cpu) {
+    uint64_t entry;
+    while (!(entry = __atomic_load_n(&g_handoff[cpu].entry, __ATOMIC_ACQUIRE))) __asm__ volatile("wfe");
+    const uint64_t context = g_handoff[cpu].context;
+    __atomic_store_n(&g_handoff[cpu].state, CPU_ONLINE, __ATOMIC_RELEASE);
+    uart_puts("[PI4-SMP] cpu ");
+    uart_hex(cpu);
+    uart_puts(" enters XNU at ");
+    uart_hex(entry);
+    uart_puts("\n");
+    el2_setup_cpu(cpu);
+    enter_el1(entry, context);
+}
+
+/* CPU_OFF from a secondary: forget its entry, wait for the next CPU_ON. */
+static void psci_cpu_off(TrapFrame *tf) {
+    const unsigned cpu = cpu_index();
+    (void)tf;
+    if (cpu == 0) return;
+    __atomic_store_n(&g_handoff[cpu].entry, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_handoff[cpu].state, CPU_OFFLINE, __ATOMIC_RELEASE);
+    secondary_enter(cpu);
+}
+#endif
+
 static void handle_call(TrapFrame *tf) {
     const uint64_t fid = tf->x[0];
     /* A guest that still makes calls is alive: a test start's watchdog gets its 15 s again. */
@@ -251,7 +319,33 @@ static void handle_call(TrapFrame *tf) {
         tf->x[0] = 0x00010001ULL; /* 1.1 */
         break;
     case PSCI_FEATURES:
-        tf->x[0] = (tf->x[1] == PSCI_SYSTEM_RESET || tf->x[1] == PSCI_SYSTEM_OFF) ? 0ULL : PSCI_NOT_SUPPORTED;
+        tf->x[0] = (tf->x[1] == PSCI_SYSTEM_RESET || tf->x[1] == PSCI_SYSTEM_OFF || tf->x[1] == PSCI_VERSION ||
+                    tf->x[1] == PSCI_FEATURES ||
+                    (PI4_CPUS > 1 && (tf->x[1] == PSCI_CPU_ON || tf->x[1] == PSCI_CPU_ON_32 ||
+                                      tf->x[1] == PSCI_CPU_OFF || tf->x[1] == PSCI_AFFINITY_INFO)))
+                       ? 0ULL
+                       : PSCI_NOT_SUPPORTED;
+        break;
+#if PI4_CPUS > 1
+    case PSCI_CPU_ON:
+    case PSCI_CPU_ON_32:
+        tf->x[0] = (uint64_t)psci_cpu_on(tf->x[1], tf->x[2], tf->x[3]);
+        break;
+    case PSCI_AFFINITY_INFO: {
+        const uint64_t id = tf->x[1] & 0xffULL;
+        if (id >= PI4_CPUS || (tf->x[1] & 0xffffff00ULL)) {
+            tf->x[0] = (uint64_t)-2LL;
+        } else {
+            const unsigned st = id == 0 ? CPU_ONLINE : __atomic_load_n(&g_handoff[id].state, __ATOMIC_ACQUIRE);
+            tf->x[0] = st == CPU_ONLINE ? 0ULL : st == CPU_STARTING ? 2ULL : 1ULL;
+        }
+        break;
+    }
+    case PSCI_CPU_OFF:
+        psci_cpu_off(tf); /* returns only for CPU 0, which can't go */
+        tf->x[0] = (uint64_t)-3LL;
+        break;
+#endif
         break;
     case PSCI_SYSTEM_RESET:
         uart_puts("[PI4-EL2] PSCI SYSTEM_RESET\n");
@@ -655,6 +749,25 @@ void el2_handle_sync(TrapFrame *tf) {
         uart_puts("\n");
     }
     if (ec == 0x32u && shadow_mmu_handle_step(tf)) return;
+    if (ec == 0x16u && (iss & 0xffffu)) { /* diagnostics: "hvc #n" patched over a function's first word (a NOP here) */
+        static uint32_t traces;
+        if (traces++ < 200u) {
+            uart_puts("[PI4-TRACE] #");
+            uart_hex(iss & 0xffffu);
+            uart_puts(" cpu ");
+            uart_hex(cpu_index());
+            uart_puts(" lr ");
+            uart_hex(tf->x[30]);
+            uart_puts(" x0 ");
+            uart_hex(tf->x[0]);
+            uart_puts(" x1 ");
+            uart_hex(tf->x[1]);
+            uart_puts(" x2 ");
+            uart_hex(tf->x[2]);
+            uart_puts("\n");
+        }
+        return; /* ELR is past the HVC already */
+    }
     if (ec == 0x16u || ec == 0x17u) { /* HVC, SMC */
         if (tf->x[0] == MALUM_HVC_PT_ATOMIC) {
             shadow_mmu_lse_hvc(tf);
@@ -689,6 +802,14 @@ void el2_handle_sync(TrapFrame *tf) {
 static uint64_t mon_read(const volatile uint64_t *p) { return *p; }
 
 void el2_secondary_main(uint64_t cpu) {
+#if PI4_CPUS > 1
+    if (cpu < PI4_CPUS) {
+        shadow_mmu_init_cpu(); /* EL2's MMU and stage 2 on this core: the tables are CPU 0's */
+        __atomic_store_n(&g_handoff[cpu].in_el2, 1u, __ATOMIC_RELEASE);
+        secondary_enter(cpu);
+    }
+    for (;;) __asm__ volatile("wfe");
+#endif
     if (cpu != 1u) for (;;) __asm__ volatile("wfe");
     uart_puts("[PI4-EL2] cpu1: stall monitor running\n");
     uint64_t last = ~0ULL, since = SYSREG(cntpct_el0), reported = 0;
@@ -729,7 +850,6 @@ static void start_stall_monitor(void) {
     __asm__ volatile("str %0, [%1]\ndc civac, %1\ndsb sy\nsev" ::"r"(0x80000ULL), "r"(0xe0UL) : "memory");
 }
 
-extern _Noreturn void enter_el1(uint64_t entry, uint64_t x0);
 extern const uint8_t el1_payload_start[], el1_payload_end[];
 
 /* The EL1 test is linked for GUEST_ENTRY_PA and carried in this image (pi4_el1_payload.S). Copied with EL2's MMU on,
@@ -856,7 +976,7 @@ void el2_main(uint64_t dtb) {
         uart_puts("\n");
         g_mon.started = 1;
         mon_clean();
-        start_stall_monitor();
+        if (PI4_CPUS == 1) start_stall_monitor(); /* CPU 1 watches CPU 0; with SMP it runs XNU */
         uart_flush();
         enter_el1(plan->entry, plan->boot_args);
     }
