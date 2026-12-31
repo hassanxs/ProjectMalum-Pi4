@@ -72,8 +72,12 @@ static inline uint32_t rd32(uintptr_t a) { return *(volatile uint32_t *)a; }
 static inline void wr32(uintptr_t a, uint32_t v) { *(volatile uint32_t *)a = v; }
 #define SYSREG(name) ({ uint64_t _v; __asm__ volatile("mrs %0, " #name : "=r"(_v)); _v; })
 
+/* EL2 shares the PL011 with the kernel. While the kernel has it switched off (CR without UARTEN and TXE, as during
+ * its own set-up) a character would never leave and the FIFO would fill for good: drop it instead. The wait for room
+ * is bounded for the same reason. */
 static void uart_putc(char c) {
-    while (rd32(PI4_UART_BASE + 0x18) & (1u << 5)) {}
+    if ((rd32(PI4_UART_BASE + 0x30) & 0x101u) != 0x101u) return;
+    for (uint32_t n = 0; (rd32(PI4_UART_BASE + 0x18) & (1u << 5)) && n < 2000000u; ++n) {}
     wr32(PI4_UART_BASE, (uint32_t)(unsigned char)c);
 }
 
@@ -85,7 +89,7 @@ static void uart_puts(const char *s) {
 }
 
 static void uart_flush(void) {
-    while (rd32(PI4_UART_BASE + 0x18) & (1u << 3)) {} /* FR.BUSY */
+    for (uint32_t n = 0; (rd32(PI4_UART_BASE + 0x18) & (1u << 3)) && n < 2000000u; ++n) {} /* FR.BUSY */
 }
 
 static void uart_hex(uint64_t v);
@@ -107,10 +111,27 @@ static void uart_hex(uint64_t v) {
 
 /* The power manager's watchdog: resets the whole chip when its 20-bit countdown (65536 ticks a second) reaches 0.
  * Same block and numbers as the BCM2712's; drivers/bcm2712/watchdog_bcm2712.hpp names their sources. */
+/* PI4_RUN_SECONDS (board tests): after that long the watchdog isn't fed any more, so the board restarts into its
+ * normal system by itself within 15 s, wherever the kernel is. 0, the default, feeds it for good. */
+#ifndef PI4_RUN_SECONDS
+#define PI4_RUN_SECONDS 0
+#endif
 static void watchdog_set(uint32_t ticks) {
 #ifdef PI4_EL2_QEMU
     (void)ticks; /* QEMU's power manager resets at once */
 #else
+    if (PI4_RUN_SECONDS) {
+        static uint64_t start, announced;
+        const uint64_t now = SYSREG(cntpct_el0);
+        if (!start) start = now;
+        if (now - start > 24000000ULL * PI4_RUN_SECONDS) {
+            if (!announced) {
+                announced = 1;
+                uart_puts("\n[PI4-EL2] test time is up: the board restarts within 15 s\n");
+            }
+            return;
+        }
+    }
     wr32(PI4_PM_BASE + PM_WDOG, PM_PASSWORD | (ticks & 0xfffffu));
     uint32_t rstc = rd32(PI4_PM_BASE + PM_RSTC);
     wr32(PI4_PM_BASE + PM_RSTC, PM_PASSWORD | (rstc & 0x00ffffffu & ~0x30u) | PM_FULL_RESET);
@@ -188,6 +209,23 @@ void el2_handle_unhandled(TrapFrame *tf) {
     uart_puts(" SPSR=");
     uart_hex(tf->spsr);
     uart_puts("\n");
+}
+
+/* Stall monitor (diagnostics). CPU 0 notes every trap here; CPU 1, woken from the firmware's spin table into
+ * el2_secondary_main, watches it with its MMU off and prints what CPU 0 last did if the traps stop for 2 s. So the
+ * line is in its own cache line, cleaned to memory after each change. */
+struct stall_monitor {
+    uint64_t traps, esr, elr, far, spsr, lr, in_el2, started;
+} __attribute__((aligned(64)));
+static struct stall_monitor g_mon;
+
+static inline void mon_clean(void) {
+    __asm__ volatile("dc civac, %0\ndsb sy" ::"r"(&g_mon) : "memory");
+}
+
+void el2_sync_exit(void) {
+    g_mon.in_el2 = 0;
+    mon_clean();
 }
 
 void el2_handle_irq(TrapFrame *tf) {
@@ -281,6 +319,40 @@ static uint64_t s2_fault_hpfar(uint64_t esr, uint64_t far) {
     return (par & 0x0000fffffffff000ULL) >> 8;
 }
 
+/* Reads a 64-bit word at a guest virtual address (stage 1 by AT, stage 2 is the identity for RAM). 0 if unmapped. */
+static int guest_read64(uint64_t va, uint64_t *out) {
+    if (va & 7u) return 0;
+    const uint64_t guest_par = SYSREG(par_el1);
+    __asm__ volatile("at s1e1r, %0\nisb" ::"r"(va) : "memory");
+    const uint64_t par = SYSREG(par_el1);
+    __asm__ volatile("msr par_el1, %0" ::"r"(guest_par));
+    if (par & 1) return 0;
+    const uint64_t pa = (par & 0x0000fffffffff000ULL) | (va & 0xfffULL);
+    if (pa < 0x40000000ULL || pa >= 0xFC000000ULL) return 0;
+    *out = *(volatile uint64_t *)pa;
+    return 1;
+}
+
+/* The guest's call stack from its frame pointers, for a log that says who called. */
+static void guest_backtrace(const TrapFrame *tf) {
+    uart_puts("[PI4-EL2] backtrace: pc ");
+    uart_hex(tf->elr);
+    uart_puts(" lr ");
+    uart_hex(tf->x[30]);
+    uint64_t fp = tf->x[29];
+    for (int i = 0; i < 24 && fp; ++i) {
+        uint64_t next, lr;
+        if (!guest_read64(fp, &next) || !guest_read64(fp + 8, &lr)) break;
+        uart_puts(" ");
+        uart_hex(lr & 0x0000ffffffffffffULL ? (lr | 0xffff000000000000ULL) : lr);
+        fp = next;
+    }
+    uart_puts("\n");
+    uart_puts("[PI4-EL2] x0-x3 ");
+    for (int i = 0; i < 4; ++i) { uart_hex(tf->x[i]); uart_puts(" "); }
+    uart_puts("\n");
+}
+
 /* Heartbeat for board runs: counts of traps by kind, printed now and then, so a log shows whether the kernel idles
  * (WFI), works (stage-2 faults, system registers) or went quiet. */
 static uint64_t g_traps, g_wfi, g_wfe, g_s2, g_sys, g_hvc;
@@ -338,12 +410,10 @@ static int gicc_trap(TrapFrame *tf, uint64_t esr, uint64_t offset) {
     return 1;
 }
 
-/* The guest's writes to the PL011 (stage 2 has its page read-only). The data register and the rest pass through, with
- * three exceptions: CR (0x30) loses CTS and RTS flow control (bits 15, 14), whose lines aren't wired on the Pi 4, and
- * IBRD/FBRD (0x24, 0x28) are dropped, so the firmware's 115200 baud stays whatever clock the kernel assumes. The first
- * configuration writes are printed. Returns 0 if the access has no syndrome. */
+/* The guest's accesses to the PL011: stage 2 has its page read-only, so writes come here (reads too with
+ * PI4_TRAP_UART, which reports long polls). Returns 0 if the access has no syndrome. */
 static int uart_write_trap(TrapFrame *tf, uint64_t esr, uint64_t offset) {
-    static uint32_t logs;
+    static uint32_t logs __attribute__((unused));
     if (!((esr >> 24) & 1u)) return 0; /* need ISV */
     const uint32_t srt = (uint32_t)((esr >> 16) & 31u);
     if (!((esr >> 6) & 1u)) { /* a read (with PI4_TRAP_UART the page has no access at all) */
@@ -371,24 +441,53 @@ static int uart_write_trap(TrapFrame *tf, uint64_t esr, uint64_t offset) {
             uart_hex(rd32(PI4_UART_BASE + 0x3c));
             uart_puts(" DMACR ");
             uart_hex(rd32(PI4_UART_BASE + 0x48));
+            /* does it drain at all, and how fast? counter ticks until TXFF clears, then until the FIFO is empty */
+            const uint64_t t0 = SYSREG(cntpct_el0);
+            uint64_t t1 = 0, t2 = 0;
+            while (SYSREG(cntpct_el0) - t0 < 54000000ULL * 3) {
+                const uint32_t fr = rd32(PI4_UART_BASE + 0x18);
+                if (!t1 && !(fr & (1u << 5))) t1 = SYSREG(cntpct_el0) - t0;
+                if (!t2 && (fr & (1u << 7))) { t2 = SYSREG(cntpct_el0) - t0; break; }
+            }
+            uart_puts(" notfull@");
+            uart_hex(t1);
+            uart_puts(" empty@");
+            uart_hex(t2);
+            uart_puts(" CM_UARTCTL ");
+            uart_hex(rd32(0xFE1010F0UL));
+            uart_puts(" DIV ");
+            uart_hex(rd32(0xFE1010F4UL));
+            uart_puts(" GPFSEL1 ");
+            uart_hex(rd32(0xFE200004UL));
+            uart_puts(" PUPPDN0 ");
+            uart_hex(rd32(0xFE2000E4UL));
             uart_puts("\n");
+            guest_backtrace(tf);
         }
         tf->elr += 4;
         return 1;
     }
     uint32_t value = (uint32_t)(srt < 31u ? tf->x[srt] : 0u);
-    if (offset != 0x00u && logs < 24u) {
-        ++logs;
-        uart_flush();
-        uart_puts("[PI4-EL2] guest PL011 write +");
-        uart_hex(offset);
-        uart_puts(" = ");
-        uart_hex(value);
-        uart_puts("\n");
-    }
     tf->elr += 4;
-    if (offset == 0x24u || offset == 0x28u) return 1;
-    if (offset == 0x30u) value &= ~((1u << 15) | (1u << 14));
+    /* XNU sets the PL011 up a second time during boot: UART off (CR 0x300), LCRH, UART on (CR 0x301). On the board a
+     * PL011 switched off while it still has characters to send stopped sending for good: FR stayed TXFF | BUSY and
+     * the kernel waited for room forever (2026-12-31). The firmware has already set it up (115200 8N1, FIFOs on), so
+     * its configuration registers keep that: CR, LCRH, IBRD, FBRD, IFLS and DMACR writes are dropped. Data and the
+     * interrupt mask/clear pass through. */
+    if (offset == 0x24u || offset == 0x28u || offset == 0x2cu || offset == 0x30u || offset == 0x34u ||
+        offset == 0x48u) {
+#ifdef PI4_TRAP_UART
+        if (logs < 24u) {
+            ++logs;
+            uart_puts("[PI4-EL2] guest PL011 write dropped +");
+            uart_hex(offset);
+            uart_puts(" = ");
+            uart_hex(value);
+            uart_puts("\n");
+        }
+#endif
+        return 1;
+    }
     wr32(PI4_UART_BASE + offset, value);
     return 1;
 }
@@ -402,6 +501,14 @@ void el2_handle_sync(TrapFrame *tf) {
     const uint32_t iss = (uint32_t)(esr & 0x1ffffff);
 
     ++g_traps;
+    g_mon.traps = g_traps;
+    g_mon.esr = esr;
+    g_mon.elr = tf->elr;
+    g_mon.far = SYSREG(far_el2);
+    g_mon.spsr = tf->spsr;
+    g_mon.lr = tf->x[30];
+    g_mon.in_el2 = 1;
+    mon_clean();
     if (ec == 0x01u && (iss & 1u)) ++g_wfe;
     else if (ec == 0x01u) ++g_wfi;
     else if (ec == 0x24u) ++g_s2;
@@ -455,14 +562,20 @@ void el2_handle_sync(TrapFrame *tf) {
         return;
     }
     if (ec == 0x01u && !(iss & 1u)) {
-        /* WFI. The watchdog was fed above. A WFI here doesn't wake for an interrupt routed to EL1 (IMO = 0): on the
-         * board the CPU slept for good the first time the kernel went idle (QEMU wakes it anyway). So route physical
-         * interrupts to EL2 while we wait: EL2 has them masked, nothing is taken here, but a pending one wakes the WFI.
-         * Then route them back, and EL1 takes it as soon as we return past its WFI. */
-        uint64_t hcr;
-        __asm__ volatile("mrs %0, hcr_el2" : "=r"(hcr));
-        __asm__ volatile("msr hcr_el2, %0\nisb\ndsb sy\nwfi\nmsr hcr_el2, %1\nisb"
-                         ::"r"(hcr | HCR_IMO), "r"(hcr) : "memory");
+        /* WFI: the kernel idles until an interrupt. XNU can idle for half a minute when nothing is due (its timer
+         * was set 26 s ahead on the board), longer than the watchdog's 15 s. So EL2 waits here instead, feeding it:
+         * WFE, woken by the counter's event stream (el2_setup_cpu), until the GIC has an interrupt pending for this
+         * CPU (GICC_HPPIR, which has no side effects). EL1 takes it as soon as we return past its WFI. A WFI at EL2
+         * isn't used: it doesn't wake for an interrupt routed to EL1. */
+        uint64_t fed = SYSREG(cntpct_el0);
+        while ((rd32(PI4_GICC_BASE + 0x18) & 0x3ffu) == 0x3ffu) {
+            __asm__ volatile("wfe");
+            const uint64_t now = SYSREG(cntpct_el0);
+            if (now - fed > 24000000ULL) {
+                watchdog_set(15u << 16);
+                fed = now;
+            }
+        }
         tf->elr += 4;
         return;
     }
@@ -535,9 +648,48 @@ void el2_handle_sync(TrapFrame *tf) {
     for (;;) __asm__ volatile("wfe");
 }
 
+/* CPU 1, MMU and caches off: reads of g_mon go to memory, where CPU 0 cleans it. */
+static uint64_t mon_read(const volatile uint64_t *p) { return *p; }
+
 void el2_secondary_main(uint64_t cpu) {
-    (void)cpu;
-    for (;;) __asm__ volatile("wfe"); /* the firmware keeps the others in its spin table; nothing comes here yet */
+    if (cpu != 1u) for (;;) __asm__ volatile("wfe");
+    uart_puts("[PI4-EL2] cpu1: stall monitor running\n");
+    uint64_t last = ~0ULL, since = SYSREG(cntpct_el0), reported = 0;
+    for (;;) {
+        const uint64_t traps = mon_read(&g_mon.traps), now = SYSREG(cntpct_el0);
+        if (traps != last) {
+            last = traps;
+            since = now;
+            reported = 0;
+            continue;
+        }
+        if (reported || !mon_read(&g_mon.started) || now - since < 24000000ULL * 2) continue;
+        if (mon_read(&g_mon.in_el2) && ((mon_read(&g_mon.esr) >> 26) & 0x3fu) == 0x01u) continue; /* idling */
+        reported = 1;
+        uart_puts("\n[PI4-EL2] cpu1: no trap from cpu0 for 2 s. Last trap #");
+        uart_hex(traps);
+        uart_puts(mon_read(&g_mon.in_el2) ? ", cpu0 still IN EL2 handling it" : ", cpu0 back in EL1");
+        uart_puts(": ESR ");
+        uart_hex(mon_read(&g_mon.esr));
+        uart_puts(" ELR ");
+        uart_hex(mon_read(&g_mon.elr));
+        uart_puts(" FAR ");
+        uart_hex(mon_read(&g_mon.far));
+        uart_puts(" SPSR ");
+        uart_hex(mon_read(&g_mon.spsr));
+        uart_puts(" LR ");
+        uart_hex(mon_read(&g_mon.lr));
+        uart_puts("\n[PI4-EL2] cpu1: GICD ISPENDR1-4 ");
+        for (uint32_t i = 1; i < 5; ++i) { uart_hex(rd32(0xFF841200UL + 4 * i)); uart_puts(" "); }
+        uart_puts("GICD ISACTIVER1-4 ");
+        for (uint32_t i = 1; i < 5; ++i) { uart_hex(rd32(0xFF841300UL + 4 * i)); uart_puts(" "); }
+        uart_puts("\n");
+    }
+}
+
+/* Wakes CPU 1 from the firmware's spin table (armstub8: CPU n waits for an address at 0xd8 + 8 n) into _start. */
+static void start_stall_monitor(void) {
+    __asm__ volatile("str %0, [%1]\ndc civac, %1\ndsb sy\nsev" ::"r"(0x80000ULL), "r"(0xe0UL) : "memory");
 }
 
 extern _Noreturn void enter_el1(uint64_t entry, uint64_t x0);
@@ -656,6 +808,9 @@ void el2_main(uint64_t dtb) {
         uart_puts(", boot_args ");
         uart_hex(plan->boot_args);
         uart_puts("\n");
+        g_mon.started = 1;
+        mon_clean();
+        start_stall_monitor();
         uart_flush();
         enter_el1(plan->entry, plan->boot_args);
     }

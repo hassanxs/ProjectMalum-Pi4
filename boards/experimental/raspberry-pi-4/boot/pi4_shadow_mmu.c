@@ -682,19 +682,22 @@ void shadow_mmu_init(void) {
                     l2[b] = S2_GIC_L3_PA | 3ULL;
                     continue;
                 }
-#ifdef PI4_TRAP_UART
                 if (base == (PI4_UART_PA & ~0x1fffffULL)) {
                     /* Pi 4: the 2 MiB around the PL011 in 4 KiB pages, its page read-only, so EL2 sees every write
-                     * the guest makes to it (pi4_el2.c, uart_write_trap) and reads stay direct. */
+                     * the guest makes to it (pi4_el2.c, uart_write_trap) and reads stay direct. With PI4_TRAP_UART
+                     * (diagnostics) reads trap too. */
                     uint64_t *pt = (uint64_t *)S2_MMIO_L3_PA;
                     for (uint32_t p = 0; p < 512u; ++p) {
                         const uint64_t pa = base | ((uint64_t)p << 12);
+#ifdef PI4_TRAP_UART
                         pt[p] = pa | S2_DEVICE | S2AP(pa == PI4_UART_PA ? 0 : 3) | 3ULL;
+#else
+                        pt[p] = pa | S2_DEVICE | S2AP(pa == PI4_UART_PA ? 1 : 3) | 3ULL;
+#endif
                     }
                     l2[b] = S2_MMIO_L3_PA | 3ULL;
                     continue;
                 }
-#endif
                 l2[b] = base | S2_DEVICE | S2AP(3) | 1ULL;
                 continue;
             }

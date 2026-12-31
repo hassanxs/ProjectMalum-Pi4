@@ -127,6 +127,7 @@ el2_sync_a64:
     SAVE_REGS
     mov  x0, sp
     bl   el2_handle_sync
+    bl   el2_sync_exit
     RESTORE_REGS
 
 el2_irq_a64:
