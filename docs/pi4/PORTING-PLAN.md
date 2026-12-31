@@ -498,6 +498,25 @@ Next in M2:
 - Measure: traps per second by kind (`trap_census.cpp`), boot time, shadow memory used.
 - **Done when:** a shell on serial runs commands; stress run without corruption.
 
+**M3 progress, 2027-01-01: a shell on the board from Apple's RAM disk** (commits `4f203ba`, `b52e6a0`, `ece6f38`; log
+`m3/pi4-ramdisk-shell-2027-01-01.log`). On the 8 GB Pi 4 launchd enters single-user mode about 70 s after power on and
+the root shell runs commands typed on the serial console: `uname -a` (Darwin 27.2.0, `RELEASE_ARM64_VMAPPLE`),
+`sysctl hw.pagesize` = 16384, `hw.memsize` = 3 GB, `ls /`. In QEMU raspi4b also a fork/exec loop. What it took:
+- `extract_ipsw.py --ramdisk` (restore RAM disk `141-12288-179.dmg`, 373 MB; trust cache `141-12288-179.dmg.trustcache`).
+  `pack_pi4.py --ramdisk --trustcache` leaves out the 40 MB of all-zero 64 KiB chunks (the stub zeroes memory), so the
+  image is 413 MB and fits the FAT partition in place of the plain one (32 MB free left).
+- **User space on ARMv8.0** (`MALUM_V8_0_EL0` in the shim, Pumila's EL0 parts): LSE atomics, AES/SHA-1/SHA-256/PMULL
+  (calls `v8_crypto_exec` in the EL1 slot), FP16/DotProd/RDM (`v8_0_simd.c`, new slot `0x…8D8C000`, with the LSE helpers
+  out of line), Tier 1 LDAPR → LDAR and SSBS/PAN/UAO → NOP. The A72 shim is built with `-finline-limit=20` to fit.
+  The Pi 4 kext now goes above `0x…8D90000`.
+- **Stale code on the board** (QEMU has no caches): XNU's `CleanPoU_DcacheRegion` (`0x…9ECD564`) is only `dsb sy; ret`
+  because Apple's cores have `CTR_EL0.IDC = 1`; the A72 needs the clean before `IC IVAU`. Now a real 64-byte-line loop
+  (`v8_0_cache.S`). The shim also retries an unhandled user instruction once (EL2 HVC `0x77770023`).
+- Counter: exactly 24 MHz against the 1 MHz system timer while busy, but ~16.9 MHz averaged over a run: it seems to
+  slow while the core idles in WFE. To look into (kernel time runs slow; `PI4_RUN_SECONDS` limits run ~40 % long).
+- Left in M3: stress run (fork/exec/mmap, many processes), the other 3 CPUs (PSCI CPU_ON), trap census, the SIMD
+  emulation's test (Pumila's is macOS-only), the counter.
+
 ### M4. Storage and USB (about 1–2 months)
 
 - `drivers/experimental/bcm2711/`: EMMC2 SDHCI (start from `sdhci_bcm2712.cpp`; the controller family is the same,
