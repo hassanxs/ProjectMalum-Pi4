@@ -397,7 +397,7 @@ Raw numbers: `m1/kernel.json`, `m1/recovery-cache.json`. Counts are static and a
 **Verdict: go.** The instruction gap is large in count but fully covered by existing, hardware-tested techniques.
 The risk moves to M2/M3: performance of the traps on a 1.5 GHz A72 and porting Pumila's EL2 to the BCM2711.
 
-### M2. Apple's kernel prints on the Pi 4 serial port (about 2–3 months)
+### M2. Apple's kernel prints on the Pi 4 serial port (about 2–3 months) — DONE 2027-01-01
 
 The proof that the port can work.
 
@@ -471,19 +471,25 @@ Next in M2:
    Pumila's entry lost x16 when handing a trap to XNU. Left for later: the kernel's 8 FP16/DotProd sites at EL1,
    faults inside an emulated atomic on a user address, `lse_inline` hot-site veneers (speed), EL0 extras (Pumila's
    tier-1 LDAPR/SSBS rewrites for user code, EL0 crypto/SIMD/LSE through a second slot).
-5. Apple's kernel in place of the EL1 test, **in progress, 2026-12-31 night (commit `1e03a52`)**: `pack_pi4.py` +
+5. Apple's kernel in place of the EL1 test, **done 2027-01-01 (commit `1ba6fdb`)**: `pack_pi4.py` +
    `pi4_boot_data.py` (Apple DT for the Pi 4, image loaded as `initramfs … 0x10000000`), the stub zeroes the kernel's
-   memory, copies and enters XNU. **QEMU raspi4b: XNU boots to "Waiting on IOMedia" (the M2 goal in emulation).**
-   **Board: XNU runs** (banner, IOKit, PSCI, BSD, AMFI, AppleCredentialManager, AppleVPKeyStore, Image4) and stops
-   ~3 s in, after Image4's "nonce digest for slot 13", with no more EL2 traps; then the watchdog restarts the board.
-   Fixed on the way (all board-only, QEMU hid them): RAM not zeroed; vendor HVCs `0xC1xx…`; PV registers at
-   `0x400000`; WFI at EL2 doesn't wake for EL1-routed IRQs (now waits with IMO set); WFE in XNU's serial loop slept
-   forever (WFE now trapped, event stream on); watchdog fed by traps, GICC accesses (trapped, with an interrupt
-   sampler) and an "alive" HVC from the EL1 emulation. **Next:** find the last stall. Leading idea: XNU's serial loop
-   busy-polls the PL011 (`serial_init+0x9EC…0xA8C`, ready = `FR.TXFF == 0`) with IRQs masked and the UART stops
-   draining; the `PI4_TRAP_UART=1` diagnostic build (every PL011 access trapped, long polls reported) is ready to run.
-   Also: `debug=0x14a` (the Pi 5's) instead of `0x14e` halves serial output; then 3 of 3 boots, logs into `m2/`, the
-   Pi 4 kext above `0x…8D8C000`, 24 MHz armstub. M4 storage: the user's USB 3 SSD in a USB-C enclosure.
+   memory, copies and enters XNU. **On the 8 GB board XNU boots to "Waiting on <IOMedia Apple_HFS>" in 3 of 3 starts**
+   (logs `m2/pi4-xnu-iomedia-boot{1,2,3}-2027-01-01.log`), through IOKit, PSCI, BSD, AMFI, AppleCredentialManager,
+   AppleVPKeyStore, Image4, networking (dlil, lo0), APFS, NFS and Apple System Policy. Same in QEMU raspi4b.
+   Board-only problems found and fixed (QEMU hid all of them):
+   - RAM holds what Linux left: zero the kernel's memory before copying.
+   - Apple's vendor HVCs `0xC1xx…` answered with 0; the paravirtual registers at `0x400000` read as zero.
+   - A WFI at EL2 doesn't wake for an interrupt routed to EL1; WFE in XNU's serial loop slept forever (now trapped,
+     with the counter's event stream on).
+   - **The "stall" after Image4 was idle, not a hang**: XNU idled with its next timer ~26 s ahead and the stub fed the
+     15 s watchdog only on traps. Found with a stall monitor on CPU 1 (woken from the spin table at EL2). EL2 now
+     idles for the kernel with WFE + `GICC_HPPIR` and feeds the watchdog meanwhile.
+   - XNU's second PL011 set-up is dropped (the page is read-only in stage 2); the firmware's 115200 8N1 stays.
+   - Test runs: build with `PI4_RUN_SECONDS=120` and the board restarts into Linux by itself (without it the kernel
+     runs for good and the board needs a power cycle).
+   Left for later: `debug=0x14a` to halve serial output, the Pi 4 kext above `0x…8D8C000`, the 24 MHz armstub (CNTFRQ
+   still says 54 MHz), the 4 retries of one emulated atomic on a write-protected page table, the CPU 1 monitor's idle
+   filter. **M2 is done.** M4 storage: the user's USB 3 SSD in a USB-C enclosure.
 
 ### M3. Shell from Apple's RAM disk (about 1 month)
 

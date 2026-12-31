@@ -1,10 +1,10 @@
 # ProjectMalum on the Raspberry Pi 4: work in progress
 
 > **Work in progress. Not usable yet.** This is an experimental port of [ProjectMalum](https://github.com/Cam396/ProjectMalum)
-> to the Raspberry Pi 4 (BCM2711, 4 × Cortex-A72). Apple's kernel starts on the board but does not boot to a shell or a
-> desktop. Nothing here has been offered to upstream yet; it will go there as small pull requests once it works.
+> to the Raspberry Pi 4 (BCM2711, 4 × Cortex-A72). Apple's kernel boots on the board until it waits for a boot disk; there is
+> no shell or desktop yet. Nothing here has been offered to upstream yet; it will go there as small pull requests once it works.
 
-## Where it stands (2026-12-31)
+## Where it stands (2027-01-01)
 
 | | |
 |---|---|
@@ -12,7 +12,7 @@
 | Shadow MMU (16 KiB guest pages on a CPU with 4 KiB) | Pumila's, ported: 26 of 26 checks on the board, incl. 300 address spaces and pool eviction |
 | Kernel translation for the A72 | `malum_xlate.py --cpu cortex-a72`, `inject_el1_shim.py --cpu cortex-a72`; Pi 5 output byte-identical |
 | The kernel's LSE atomics and crypto at EL1 | Emulated (`core/kernel/v8_0_*`), checked against the real instructions under qemu-aarch64 |
-| Apple's kernel | QEMU `raspi4b`: boots to "Waiting on IOMedia". Real Pi 4: runs ~3 s (IOKit, BSD, key store, Image4), then stalls |
+| Apple's kernel | **Boots to "Waiting on IOMedia" on the real Pi 4** (3 of 3 starts) and in QEMU `raspi4b`: IOKit, BSD, APFS, networking. No disk yet |
 | Storage, USB, network, display, more than one core | Not started |
 
 The details, the decisions and every measurement are in [PORTING-PLAN.md](PORTING-PLAN.md); the code is in
