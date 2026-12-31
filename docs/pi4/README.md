@@ -13,8 +13,8 @@
 | Kernel translation for the A72 | `malum_xlate.py --cpu cortex-a72`, `inject_el1_shim.py --cpu cortex-a72`; Pi 5 output byte-identical |
 | The kernel's LSE atomics and crypto at EL1 | Emulated (`core/kernel/v8_0_*`), checked against the real instructions under qemu-aarch64 |
 | Apple's kernel | **Boots to "Waiting on IOMedia" on the real Pi 4** (3 of 3 starts) and in QEMU `raspi4b`: IOKit, BSD, APFS, networking. No disk yet |
-| Apple's RAM disk | **Root shell on the real Pi 4** (serial console): `uname`, `sysctl hw.pagesize` = 16384, `ls` |
-| Storage, USB, network, display, more than one core | Not started |
+| Apple's RAM disk | **Root shell on the real Pi 4, all 4 cores**: `hw.ncpu` 4, `hw.pagesize` 16384; stress run (1,000 fork/exec, parallel 128-512 MiB checksums) clean |
+| Storage, USB, network, display | Not started |
 
 The details, the decisions and every measurement are in [PORTING-PLAN.md](PORTING-PLAN.md); the code is in
 [`boards/experimental/raspberry-pi-4/`](../../boards/experimental/raspberry-pi-4/README.md).
@@ -28,6 +28,7 @@ The details, the decisions and every measurement are in [PORTING-PLAN.md](PORTIN
 | `results/m1/`, `results/m2/kernel-a72-translated.json` | Instruction census of macOS 27.2.1's kernel and recovery shared cache, before and after translation |
 | `results/m2/*.log` | Serial logs of the board runs (local addresses and device identifiers removed) |
 | `tools/` | The M0 collection scripts, the QEMU raspi4b check, the instruction census |
+| `tools/serial-bridge.ps1` | Windows serial bridge used instead of PuTTY: shows and logs the console, sends queued commands |
 | `serial-wiring.jpg` | How the 3.3 V USB serial adapter is wired (pins 6, 8, 10) |
 
 ## What it builds on

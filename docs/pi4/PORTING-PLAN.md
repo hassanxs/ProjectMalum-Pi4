@@ -491,7 +491,7 @@ Next in M2:
    still says 54 MHz), the 4 retries of one emulated atomic on a write-protected page table, the CPU 1 monitor's idle
    filter. **M2 is done.** M4 storage: the user's USB 3 SSD in a USB-C enclosure.
 
-### M3. Shell from Apple's RAM disk (about 1 month)
+### M3. Shell from Apple's RAM disk (about 1 month) — DONE 2027-01-01
 
 - Boot with `--ramdisk` and `--trustcache` like the Orange Pi 5 does. Bring up all 4 CPUs (PSCI from TF-A).
 - Prove the shadow MMU under load: `fork`, `exec`, `mmap`, many processes. `sysctl hw.pagesize` must say 16384.
@@ -512,10 +512,23 @@ the root shell runs commands typed on the serial console: `uname -a` (Darwin 27.
 - **Stale code on the board** (QEMU has no caches): XNU's `CleanPoU_DcacheRegion` (`0x…9ECD564`) is only `dsb sy; ret`
   because Apple's cores have `CTR_EL0.IDC = 1`; the A72 needs the clean before `IC IVAU`. Now a real 64-byte-line loop
   (`v8_0_cache.S`). The shim also retries an unhandled user instruction once (EL2 HVC `0x77770023`).
-- Counter: exactly 24 MHz against the 1 MHz system timer while busy, but ~16.9 MHz averaged over a run: it seems to
-  slow while the core idles in WFE. To look into (kernel time runs slow; `PI4_RUN_SECONDS` limits run ~40 % long).
-- Left in M3: stress run (fork/exec/mmap, many processes), the other 3 CPUs (PSCI CPU_ON), trap census, the SIMD
-  emulation's test (Pumila's is macOS-only), the counter.
+- Counter: exactly 24 MHz against the 1 MHz system timer, busy and idling in WFE (local timer on the crystal,
+  control `0x0`); the kernel's clock matches the wall clock.
+**M3 done, 2027-01-01: four CPUs and a stress run on the board** (commit `e349902`; log
+`m3/pi4-smp-stress-2027-01-01.log`).
+- **SMP:** XNU starts CPUs 1-3 with `ApplePSCI::enableCPUCore` → HVC PSCI `CPU_ON`; the stub wakes the core from the
+  spin table, sets up EL2 and stage 2 on CPU 0's tables and enters XNU. `CPU_OFF`, `AFFINITY_INFO` too. Shadow MMU
+  with `PI4_CPUS=4` (Pumila's per-CPU spaces, one translation lock), DT `cpu0-3` + `cpus=4`, shim `MALUM_V8_0_SMP`
+  (user atomics naturally aligned). `hw.ncpu` = `hw.activecpu` = 4.
+- **Stress, typed through a serial bridge on the laptop** (`serial-bridge.ps1`, replaces PuTTY, logs to the same file
+  and sends `to-pi.txt`): 4 workers × 250 `fork`/`exec` of `/bin/echo` in 4 min 47 s; 8 parallel `dd | md5` of
+  128 MiB zeros, all `fde9e081…`; 4 × 512 MiB `dd bs=256m | md5` (all `aa559b4e…`) with 4 churn workers at once.
+  No panic, no lock timeout, no unhandled instruction.
+- **Measured:** shell prompt ~70 s after power on. EL2 traps over ~20 min: 45.7 M, 66 % TVM sysreg writes (30.2 M),
+  23 % stage-2 (10.5 M), WFE 3.2 M, HVC 2.0 M (atomics on page tables, alive), WFI 58 k; ~38 k/s average. Context
+  switches (translation-register writes under TVM) are the main cost: a performance item for later.
+- Left from M3 for later: SIMD emulation test (Pumila's is macOS-only), the Pi 4 kext above `0x…8D90000`, fewer TVM
+  traps, 24 MHz CNTFRQ armstub, memory above 3 GB.
 
 ### M4. Storage and USB (about 1–2 months)
 
