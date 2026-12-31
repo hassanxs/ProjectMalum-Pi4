@@ -284,19 +284,24 @@ static void handle_call(TrapFrame *tf) {
         tf->x[0] = 0ULL;
         break;
     case 0x77770001ULL: /* the shim: a user instruction it can't emulate (the program gets SIGILL); first 16 */
-    case 0x77770023ULL: { /* the shim: a base instruction trapped, from stale instruction cache; it retried */
-        static uint64_t stale;
-        ++stale;
-        if (stale <= 16u || !(stale & 255u)) {
-            uart_puts("[PI4-EL2] stale code retried #");
-            uart_hex(stale);
-            uart_puts(": pc ");
+    case 0x77770023ULL: { /* the shim: a user instruction it can't handle; retry (0) unless the same one again (1) */
+        static uint64_t stale, last_pc, last_w;
+        const int again = tf->x[1] == last_pc && tf->x[2] == last_w;
+        last_pc = tf->x[1];
+        last_w = tf->x[2];
+        if (!again) ++stale;
+        if (again || stale <= 16u || !(stale & 255u)) {
+            uart_puts(again ? "[PI4-EL2] user instruction trapped again, SIGILL: pc " : "[PI4-EL2] stale code retried #");
+            if (!again) {
+                uart_hex(stale);
+                uart_puts(": pc ");
+            }
             uart_hex(tf->x[1]);
             uart_puts(" insn ");
             uart_hex(tf->x[2]);
             uart_puts("\n");
         }
-        tf->x[0] = 0ULL;
+        tf->x[0] = again ? 1ULL : 0ULL;
         break;
     }
     case 0x77770002ULL: { /* the shim: a code page rewritten in place (Tier 1); first 12 */

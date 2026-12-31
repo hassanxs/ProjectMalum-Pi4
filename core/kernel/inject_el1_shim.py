@@ -1152,7 +1152,11 @@ EL1_SP0_VECTOR_VA = 0xFFFFFE0009EC8000
 EL1_SP1_VECTOR_VA = 0xFFFFFE0009EC8200
 XNU_EL1_SP0_SYNC_VA = 0xFFFFFE0009ECD6F8
 XNU_EL1_SP1_SYNC_VA = 0xFFFFFE0009ECD968
-V8_0_EL1_SOURCES = ("v8_0_lse_el1.S", "v8_0_lse_el1.c", "v8_0_crypto.c", "v8_0_vregs.S")
+V8_0_EL1_SOURCES = ("v8_0_lse_el1.S", "v8_0_lse_el1.c", "v8_0_crypto.c", "v8_0_vregs.S", "v8_0_cache.S")
+# CleanPoU_DcacheRegion: "dsb sy; ret" in 26B131 (Apple's cores have CTR_EL0.IDC = 1). An ARMv8.0 core needs the
+# clean before InvalidatePoU_IcacheRegion's IC IVAU (v8_0_cache.S); its first word branches there.
+CLEAN_POU_DCACHE_REGION_VA = 0xFFFFFE0009ECD564
+CLEAN_POU_DCACHE_REGION_ORIG = (0xD5033F9F, 0xD65F03C0)
 # v8_0_simd.c (FP16, DotProd, RDM for user space) and v8_0_el0_atomics.c, which the shim calls, in the next 16 KiB,
 # as Pumila's PI3_SIMD_VA.
 # With it a board's kext goes above V8_0_SIMD_VA + V8_0_SIMD_SLOT.
@@ -1235,8 +1239,14 @@ def install_v8_0_simd(kc: bytearray, code: bytes) -> None:
 
 
 def ensure_v8_0_el1(kc: bytearray, code: bytes, syms: dict[str, int], *, allow_already_patched: bool = False) -> bool:
-    """Install the handlers and point XNU's EL1 sync vectors at them; return True if this call patched."""
+    """Install the handlers, point XNU's EL1 sync vectors and CleanPoU_DcacheRegion at them; return True if this
+    call patched."""
     lo, hi = V8_0_EL1_VA, V8_0_EL1_VA + V8_0_EL1_SLOT
+    va = CLEAN_POU_DCACHE_REGION_VA
+    got = (rd32(kc, va), rd32(kc, va + 4))
+    target = branch_target(va, got[0])
+    if got != CLEAN_POU_DCACHE_REGION_ORIG and not (allow_already_patched and target is not None and lo <= target < hi):
+        raise RuntimeError(f"unexpected CleanPoU_DcacheRegion @ {va:#x}: {got[0]:#010x} {got[1]:#010x}")
     patched = False
     for vec_va, xnu in ((EL1_SP0_VECTOR_VA, XNU_EL1_SP0_SYNC_VA), (EL1_SP1_VECTOR_VA, XNU_EL1_SP1_SYNC_VA)):
         got = rd32(kc, vec_va)
@@ -1248,6 +1258,7 @@ def ensure_v8_0_el1(kc: bytearray, code: bytes, syms: dict[str, int], *, allow_a
     kc[off(lo):off(hi)] = code + struct.pack("<I", NOP_INSN) * ((V8_0_EL1_SLOT - len(code)) // 4)
     wr32(kc, EL1_SP0_VECTOR_VA, enc_b(EL1_SP0_VECTOR_VA, syms["malum_lse_el1_sp0_entry"]))
     wr32(kc, EL1_SP1_VECTOR_VA, enc_b(EL1_SP1_VECTOR_VA, syms["malum_lse_el1_sp1_entry"]))
+    wr32(kc, CLEAN_POU_DCACHE_REGION_VA, enc_b(CLEAN_POU_DCACHE_REGION_VA, syms["v8_clean_pou_dcache_region"]))
     return patched
 
 
