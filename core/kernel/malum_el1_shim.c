@@ -164,6 +164,21 @@ static int el0_store(arm_saved_state64_t *ss, uint64_t va, uint32_t n, uint64_t 
     return 0;
 }
 
+#ifdef MALUM_V8_0_EL0
+/* Is w an instruction of ARMv8.0's base set, one the A72 never traps on? Integer loads and stores (not LSE, not
+ * LDAPR), data processing with an immediate, add/subtract and logical on registers, plain branches. */
+static inline int v8_base_insn(uint32_t w) {
+    if ((w & 0x0e000000u) == 0x08000000u && !(w & (1u << 26))) /* loads and stores, general registers */
+        return (w & 0x3f200c00u) != 0x38200000u && (w & 0x3fa07c00u) != 0x08a07c00u &&
+               (w & 0xbfa07c00u) != 0x08207c00u && (w & 0x3ffffc00u) != 0x38bfc000u;
+    if ((w & 0x1c000000u) == 0x10000000u) return 1;                                  /* data processing, immediate */
+    if ((w & 0x1f000000u) == 0x0a000000u || (w & 0x1f000000u) == 0x0b000000u) return 1; /* logical, add/sub */
+    return (w & 0x7c000000u) == 0x14000000u || (w & 0xff000010u) == 0x54000000u ||  /* B, BL, B.cond */
+           (w & 0x7c000000u) == 0x34000000u ||                                       /* CBZ, CBNZ, TBZ, TBNZ */
+           (w & 0xfffffc1fu) == 0xd61f0000u || (w & 0xfffffc1fu) == 0xd63f0000u || (w & 0xfffffc1fu) == 0xd65f0000u;
+}
+#endif
+
 /* tier1_emulate(), and on ARMv8.0 cores the LDAR that tier1_rewrite_word() makes of an LDAPR, for a page that
  * can't be rewritten. */
 static int tier1_emulate_any(arm_saved_state64_t *ss, uint32_t repl) {
@@ -692,6 +707,21 @@ static int shim_translate(arm_saved_state64_t *ss, uint64_t pc, struct shim_note
         note->disp = CENSUS_RETRY;
         return 0;
     }
+
+#ifdef MALUM_V8_0_EL0
+    /* An instruction every ARMv8.0 core has can't have trapped: the core ran older bytes of this page from its
+     * instruction cache (seen on the Pi 4's A72 with a plain LDR W; QEMU has no caches). Make the page's code
+     * visible and run it again. EL2 counts these (HVC 0x77770023). */
+    if (v8_base_insn(w)) {
+        flush_code_page(kva & ~0x3fffULL, pc & ~0x3fffULL);
+        register uint64_t r0 __asm__("x0") = 0x77770023ULL;
+        register uint64_t r1 __asm__("x1") = pc;
+        register uint64_t r2 __asm__("x2") = (uint64_t)w;
+        __asm__ volatile("hvc #0" : "+r"(r0) : "r"(r1), "r"(r2));
+        note->disp = CENSUS_RETRY;
+        return 0;
+    }
+#endif
 
     /* Unhandled EL0 EC=0 opcode: log first 16 via HVC before normal SIGILL */
     {

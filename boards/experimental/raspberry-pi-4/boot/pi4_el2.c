@@ -283,6 +283,36 @@ static void handle_call(TrapFrame *tf) {
         uart_puts("\n");
         tf->x[0] = 0ULL;
         break;
+    case 0x77770001ULL: /* the shim: a user instruction it can't emulate (the program gets SIGILL); first 16 */
+    case 0x77770023ULL: { /* the shim: a base instruction trapped, from stale instruction cache; it retried */
+        static uint64_t stale;
+        ++stale;
+        if (stale <= 16u || !(stale & 255u)) {
+            uart_puts("[PI4-EL2] stale code retried #");
+            uart_hex(stale);
+            uart_puts(": pc ");
+            uart_hex(tf->x[1]);
+            uart_puts(" insn ");
+            uart_hex(tf->x[2]);
+            uart_puts("\n");
+        }
+        tf->x[0] = 0ULL;
+        break;
+    }
+    case 0x77770002ULL: { /* the shim: a code page rewritten in place (Tier 1); first 12 */
+        static uint32_t notes;
+        if (notes++ < 32u) {
+            uart_puts(fid == 0x77770001ULL ? "[PI4-EL2] user instruction not emulated: pc " : "[PI4-EL2] user page rewritten: pc ");
+            uart_hex(tf->x[1]);
+            uart_puts(fid == 0x77770001ULL ? " insn " : " first insn ");
+            uart_hex(tf->x[2]);
+            uart_puts(" x3 ");
+            uart_hex(tf->x[3]);
+            uart_puts("\n");
+        }
+        tf->x[0] = 0ULL;
+        break;
+    }
     default:
         if ((fid & 0xffff0000ULL) == 0xc1000000ULL) {
             /* Apple's own hypervisor calls of its virtual machine: the Pi 5's stub answers all of them with 0. */
@@ -372,8 +402,10 @@ static void heartbeat(void) {
     uart_hex(g_hvc);
     uart_puts(" alive ");
     uart_hex(g_alive);
-    uart_puts(" cntvct ");
-    uart_hex(SYSREG(cntvct_el0));
+    uart_puts(" cntpct ");
+    uart_hex(SYSREG(cntpct_el0));
+    uart_puts(" clo ");
+    uart_hex(rd32(0xFE003004UL)); /* the 1 MHz system timer, to measure the counter's rate against */
     uart_puts(" cntv_ctl ");
     uart_hex(SYSREG(cntv_ctl_el0));
     uart_puts(" isr ");
@@ -797,6 +829,15 @@ void el2_main(uint64_t dtb) {
     uart_puts("[PI4-EL2] counter prescaler set for 24 MHz; CNTFRQ_EL0 still says ");
     uart_hex(SYSREG(cntfrq_el0));
     uart_puts("\n");
+    { /* the counter's rate against the 1 MHz system timer, over 0.5 s */
+        const uint32_t c0 = rd32(0xFE003004UL);
+        const uint64_t p0 = SYSREG(cntpct_el0);
+        while (rd32(0xFE003004UL) - c0 < 500000u) {}
+        const uint64_t ticks = SYSREG(cntpct_el0) - p0;
+        uart_puts("[PI4-EL2] counter ticks in 0.5 s of the system timer: ");
+        uart_hex(ticks);
+        uart_puts(" (24 MHz would be 0xb71b00)\n");
+    }
 
     shadow_mmu_init();
     uart_puts("[PI4-EL2] shadow MMU on: stage 2 and EL2's MMU, 16 KiB guest tables shadowed in 4 KiB\n");
