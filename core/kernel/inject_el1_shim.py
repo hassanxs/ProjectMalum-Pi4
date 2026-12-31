@@ -163,8 +163,11 @@ SHIM_CFLAGS = (
 CPU_PROFILES = {
     "cortex-a76": {"shim_cflags": SHIM_CFLAGS, "slot_march": "armv8.2-a", "hw_crypt_march": "armv8.5-a", "v8_0": False},
     "cortex-a72": {
-        "shim_cflags": tuple(f for f in SHIM_CFLAGS if not f.startswith("-mcpu="))
-        + ("-mcpu=cortex-a72+nocrypto", "-mno-outline-atomics", "-DMALUM_NO_LSE", "-DMALUM_NO_PAN", "-DMALUM_NO_FP16"),
+        # -finline-limit=20: with the ARMv8.0 user-space emulation (MALUM_V8_0_EL0) the shim doesn't fit its region at
+        # plain -O2 (27.4 KB of code); so it's 24 KB. (-Os calls libgcc's 128-bit shifts, which the shim can't link.)
+        "shim_cflags": tuple(f for f in SHIM_CFLAGS if not f.startswith("-mcpu=")) + ("-finline-limit=20",)
+        + ("-mcpu=cortex-a72+nocrypto", "-mno-outline-atomics", "-DMALUM_NO_LSE", "-DMALUM_NO_PAN", "-DMALUM_NO_FP16",
+           "-DMALUM_V8_0_EL0"),
         "slot_march": "armv8-a",
         "hw_crypt_march": "armv8-a",
         "v8_0": True,
@@ -210,8 +213,12 @@ def scan_armv8_0_only(blob: bytes, base_va: int, name: str) -> None:
         raise RuntimeError(f"{name} contains non-ARMv8.0 instructions: {preview}")
 
 
-def compile_shim(work: Path) -> tuple[bytes, dict[str, int]]:
+def compile_shim(work: Path, defsyms: dict[str, int] | None = None) -> tuple[bytes, dict[str, int]]:
+    """defsyms: addresses of code outside the shim it calls (on ARMv8.0, the slots of compile_v8_0_el1/_simd); on
+    ARMv8.0 they are linked here when not given."""
     work.mkdir(parents=True, exist_ok=True)
+    if _cpu["v8_0"] and defsyms is None:
+        defsyms = v8_0_shim_defsyms(compile_v8_0_el1(work)[1], compile_v8_0_simd(work)[1])
     script = f"""
 ENTRY(malum_arm64e_el1_shim)
 SECTIONS {{
@@ -222,10 +229,10 @@ SECTIONS {{
 """
     sources = [SRC / "malum_el1_shim.c", SRC / "fcma_fp.S", SRC / "lse2_ops.S"]
     if clang_tools.enabled():
-        linked = clang_tools.build(work, sources, list(_cpu["shim_cflags"]), script)
+        linked = clang_tools.build(work, sources, list(_cpu["shim_cflags"]), script, defsyms)
         shim, syms = clang_tools.text_only(linked, "EL1 shim"), linked.symbols
     else:
-        shim, syms = gnu_shim(work, sources, script)
+        shim, syms = gnu_shim(work, sources, script, defsyms)
     if _cpu["v8_0"]:
         scan_armv8_0_only(shim, SHIM_VA, "EL1 shim")
     tramp_end = ((SHIM_VA + len(shim) + 63) & ~63) + TRAMP_COUNT * TRAMP_STRIDE
@@ -236,7 +243,8 @@ SECTIONS {{
     return shim, syms
 
 
-def gnu_shim(work: Path, sources: list[Path], script: str) -> tuple[bytes, dict[str, int]]:
+def gnu_shim(work: Path, sources: list[Path], script: str,
+             defsyms: dict[str, int] | None = None) -> tuple[bytes, dict[str, int]]:
     ld_script = work / "el1_shim.ld"
     ld_script.write_text(script)
     elf = work / "malum_el1_shim.elf"
@@ -244,7 +252,7 @@ def gnu_shim(work: Path, sources: list[Path], script: str) -> tuple[bytes, dict[
         [
             "aarch64-linux-gnu-gcc", *_cpu["shim_cflags"], "-static", "-no-pie",
             "-Wl,--build-id=none", "-Wl,--no-warn-rwx-segments", "-Wl,-T," + str(ld_script),
-            *map(str, sources), "-o", str(elf),
+            *(f"-Wl,--defsym={k}={v:#x}" for k, v in (defsyms or {}).items()), *map(str, sources), "-o", str(elf),
         ],
         check=True,
     )
@@ -1145,6 +1153,11 @@ EL1_SP1_VECTOR_VA = 0xFFFFFE0009EC8200
 XNU_EL1_SP0_SYNC_VA = 0xFFFFFE0009ECD6F8
 XNU_EL1_SP1_SYNC_VA = 0xFFFFFE0009ECD968
 V8_0_EL1_SOURCES = ("v8_0_lse_el1.S", "v8_0_lse_el1.c", "v8_0_crypto.c", "v8_0_vregs.S")
+# v8_0_simd.c (FP16, DotProd, RDM for user space) and v8_0_el0_atomics.c, which the shim calls, in the next 16 KiB,
+# as Pumila's PI3_SIMD_VA.
+# With it a board's kext goes above V8_0_SIMD_VA + V8_0_SIMD_SLOT.
+V8_0_SIMD_VA = V8_0_EL1_VA + V8_0_EL1_SLOT
+V8_0_SIMD_SLOT = 0x4000
 
 # fleh_dispatch64 saves ESR/FAR/ELR into the saved state (x0), then for exceptions from EL0 calls recount's
 # accounting, whose LDADDs trap on ARMv8.0 and overwrite ESR_EL1 with EC 0. The handlers after it read the registers
@@ -1163,25 +1176,36 @@ PAC_ENABLE = (0xFFFFFE0009ECDAE4, 0x37F80100, 0x14000008)
 
 def compile_v8_0_el1(work: Path) -> tuple[bytes, dict[str, int]]:
     """The EL1 LSE and crypto handlers, linked into their slot and scanned for ARMv8.0."""
-    sub = work / "v8_0_el1"
+    defsyms = {"xnu_el1_sp0_sync": XNU_EL1_SP0_SYNC_VA, "xnu_el1_sp1_sync": XNU_EL1_SP1_SYNC_VA}
+    return _v8_0_slot(work, "v8_0_el1", V8_0_EL1_VA, V8_0_EL1_SLOT, V8_0_EL1_SOURCES, defsyms, "EL1 handlers")
+
+
+def compile_v8_0_simd(work: Path) -> tuple[bytes, dict[str, int]]:
+    """v8_0_simd.c for the shim, linked into its slot and scanned for ARMv8.0."""
+    return _v8_0_slot(work, "v8_0_simd", V8_0_SIMD_VA, V8_0_SIMD_SLOT, ("v8_0_simd.c", "v8_0_el0_atomics.c"), {},
+                      "SIMD and user-space atomics")
+
+
+def _v8_0_slot(work: Path, name: str, va: int, size: int, names: tuple[str, ...], defsyms: dict[str, int],
+               what: str) -> tuple[bytes, dict[str, int]]:
+    sub = work / name
     sub.mkdir(parents=True, exist_ok=True)
     script = f"""
-MEMORY {{ slot (rx) : ORIGIN = {V8_0_EL1_VA:#x}, LENGTH = {V8_0_EL1_SLOT:#x} }}
+MEMORY {{ slot (rx) : ORIGIN = {va:#x}, LENGTH = {size:#x} }}
 SECTIONS {{
   .text : {{ *(.text*) *(.rodata*) }} > slot
   .extra : {{ *(.data*) *(.bss*) *(COMMON) }} > slot
   /DISCARD/ : {{ *(.comment) *(.note*) *(.eh_frame*) }}
 }}
-ASSERT(SIZEOF(.extra) == 0, "the EL1 handlers must be pure .text/.rodata")
+ASSERT(SIZEOF(.extra) == 0, "{what} must be pure .text/.rodata")
 """
-    defsyms = {"xnu_el1_sp0_sync": XNU_EL1_SP0_SYNC_VA, "xnu_el1_sp1_sync": XNU_EL1_SP1_SYNC_VA}
-    sources = [SRC / name for name in V8_0_EL1_SOURCES]
+    sources = [SRC / n for n in names]
     flags = [f for f in _cpu["shim_cflags"] if not f.startswith("-D")]
     if clang_tools.enabled():
         linked = clang_tools.build(sub, sources, flags, script, defsyms)
-        code, syms = clang_tools.text_only(linked, "EL1 handlers"), linked.symbols
+        code, syms = clang_tools.text_only(linked, what), linked.symbols
     else:
-        lds, elf, binf = sub / "v8_0_el1.ld", sub / "v8_0_el1.elf", sub / "v8_0_el1.bin"
+        lds, elf, binf = sub / f"{name}.ld", sub / f"{name}.elf", sub / f"{name}.bin"
         lds.write_text(script)
         subprocess.run(["aarch64-linux-gnu-gcc", *flags, "-static", "-no-pie", "-Wl,--build-id=none",
                         "-Wl,--no-warn-rwx-segments", "-Wl,-T," + str(lds),
@@ -1192,10 +1216,22 @@ ASSERT(SIZEOF(.extra) == 0, "the EL1 handlers must be pure .text/.rodata")
         syms = {p[2]: int(p[0], 16) for p in (line.split() for line in subprocess.run(
             ["aarch64-linux-gnu-nm", str(elf)], capture_output=True, text=True, check=True).stdout.splitlines())
             if len(p) >= 3}
-    if not code or len(code) > V8_0_EL1_SLOT:
-        raise RuntimeError(f"EL1 handlers ({len(code)} B) don't fit in {V8_0_EL1_SLOT:#x} B")
-    scan_armv8_0_only(code, V8_0_EL1_VA, "EL1 handlers")
+    if not code or len(code) > size:
+        raise RuntimeError(f"{what} ({len(code)} B) don't fit in {size:#x} B")
+    scan_armv8_0_only(code, va, what)
     return code, syms
+
+
+def v8_0_shim_defsyms(el1_syms: dict[str, int], simd_syms: dict[str, int]) -> dict[str, int]:
+    """What the shim's ARMv8.0 user-space emulation calls in the two slots."""
+    return {"v8_crypto_exec": el1_syms["v8_crypto_exec"],
+            **{n: simd_syms[n] for n in ("v8_simd_exec", "v8_el0_cas", "v8_el0_rmw", "v8_el0_casp")}}
+
+
+def install_v8_0_simd(kc: bytearray, code: bytes) -> None:
+    """Put v8_0_simd.c in its slot (dead FairPlay code, as the EL1 handlers' slot below it)."""
+    kc[off(V8_0_SIMD_VA):off(V8_0_SIMD_VA + V8_0_SIMD_SLOT)] = code + struct.pack("<I", NOP_INSN) * (
+        (V8_0_SIMD_SLOT - len(code)) // 4)
 
 
 def ensure_v8_0_el1(kc: bytearray, code: bytes, syms: dict[str, int], *, allow_already_patched: bool = False) -> bool:
@@ -1270,7 +1306,12 @@ def main(argv: list[str] | None = None) -> None:
             ap.error(str(exc))
 
     use_cpu(args.cpu)
-    shim, syms = compile_shim(args.work_dir)
+    v8_slots = None
+    if _cpu["v8_0"]:  # the shim calls into both slots, so they are linked first
+        v8_slots = compile_v8_0_el1(args.work_dir), compile_v8_0_simd(args.work_dir)
+        shim, syms = compile_shim(args.work_dir, v8_0_shim_defsyms(v8_slots[0][1], v8_slots[1][1]))
+    else:
+        shim, syms = compile_shim(args.work_dir)
     cache_code, cache_syms = link_cache_support(args.work_dir)
     flagm_code, flagm_syms = link_flagm_fast(args.work_dir, syms)
     gate_code, gate_syms = link_image4_gate(args.work_dir)
@@ -1326,8 +1367,10 @@ def main(argv: list[str] | None = None) -> None:
     print(f"[EL1-SHIM] AppleImage4 nonces without IOAESAccelerator @ {IMAGE4_NO_AES_VA:#x}: ENOSYS, "
           f"{'newly patched' if aes_new else 'already patched'}")
 
-    if _cpu["v8_0"]:
-        v8_code, v8_syms = compile_v8_0_el1(args.work_dir)
+    if v8_slots is not None:
+        (v8_code, v8_syms), (simd_code, _) = v8_slots
+        install_v8_0_simd(kc, simd_code)
+        print(f"[EL1-SHIM] ARMv8.0 FP16, DotProd and RDM for user space: {len(simd_code)} B @ {V8_0_SIMD_VA:#x}")
         v8_new = ensure_v8_0_el1(kc, v8_code, v8_syms, allow_already_patched=args.reinject)
         print(f"[EL1-SHIM] ARMv8.0 LSE and crypto at EL1: {len(v8_code)} B @ {V8_0_EL1_VA:#x}, EL1 sync vectors "
               f"{'newly patched' if v8_new else 'already patched'}")

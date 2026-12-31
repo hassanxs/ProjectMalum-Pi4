@@ -513,6 +513,19 @@ static inline int tier1_rewrite_word(uint32_t w, uint32_t *out) {
         *out = 0xaa1f03e0u | rt; /* MOV Xt, XZR */
         return 1;
     }
+#ifdef MALUM_V8_0_EL0
+    /* ARMv8.0 cores (the Pi 4's Cortex-A72), from Pumila's Pi 3 port (github.com/msfbeast/pumila, el0_translate.h at
+     * 065b68e, MIT). FEAT_LRCPC: LDAPR{B,H,,X} Rt, [Xn|SP] -> LDAR{B,H,,X} Rt, [Xn|SP], whose order is stronger. */
+    if ((w & 0x3ffffc00u) == 0x38bfc000u) {
+        *out = (w & 0xc00003ffu) | 0x08dffc00u;
+        return 1;
+    }
+    /* SSBS #imm, PAN #imm, UAO #imm -> NOP: the A72 has none of them */
+    if ((w & 0xfffff0ffu) == 0xd503403fu || (w & 0xfffff0ffu) == 0xd500409fu || (w & 0xfffff0ffu) == 0xd500407fu) {
+        *out = 0xd503201fu;
+        return 1;
+    }
+#endif
     return 0;
 }
 

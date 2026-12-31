@@ -27,7 +27,7 @@ from extract_ipsw import unwrap_im4p  # noqa: E402  (core/kernel, on the path th
 DEVICE_TREE = Path(os.environ.get("MALUM_DOWNLOADS_DIR", "build/downloads/macos27-27.2.1-26B131")) / "DeviceTree.vma2macosap.bin"
 WORK = Path("build/work/raspberry-pi-4")
 PLAN, PLAN_MAGIC = struct.Struct("<IIQQ"), 0x4D344950  # "PI4M"
-COPY, MOST_COPIES = struct.Struct("<QQQ"), 6
+COPY, MOST_COPIES = struct.Struct("<QQQ"), 32
 ALIGN = 0x1_0000
 KERNEL_BYTES = 81_674_240  # vma2_arm64.img of 26B131
 
@@ -48,6 +48,21 @@ def trustcache(raw: bytes | None) -> bytes:
     return struct.pack("<II", 1, 8) + raw
 
 
+def data_runs(blob: bytes, chunk: int = ALIGN) -> list[tuple[int, int]]:
+    """The parts of blob that aren't whole zero chunks, as (start, end). The stub zeroes the kernel's memory before it
+    copies, so zeros needn't travel: Apple's RAM disk has 40 MB of them, and the firmware's partition is small."""
+    zero, runs = bytes(chunk), []
+    for start in range(0, len(blob), chunk):
+        if blob[start:start + chunk] == zero[:len(blob[start:start + chunk])]:
+            continue
+        end = min(start + chunk, len(blob))
+        if runs and runs[-1][1] == start:
+            runs[-1] = (runs[-1][0], end)
+        else:
+            runs.append((start, end))
+    return runs
+
+
 def make_image(kernel: bytes, stock_tree: bytes, ramdisk: bytes = b"", trusted: bytes | None = None,
                extra_args: str = "") -> bytes:
     data.check_layout(len(ramdisk))
@@ -61,8 +76,9 @@ def make_image(kernel: bytes, stock_tree: bytes, ramdisk: bytes = b"", trusted: 
     tree = data.device_tree(stock_tree, len(trust), len(ramdisk))
     args = data.boot_args(len(tree), len(ramdisk), extra_args)
     pieces = [(data.TC_PA, trust), (data.KC_PA, kernel), (data.DT_PA, tree), (data.BA_PA, args)]
-    if ramdisk:
-        pieces.append((data.RD_PA, ramdisk))
+    pieces += [(data.RD_PA + start, ramdisk[start:end]) for start, end in data_runs(ramdisk)]
+    if len(pieces) > MOST_COPIES:
+        raise PackError(f"{len(pieces)} pieces to copy; the stub takes {MOST_COPIES}")
     head = PLAN.size + MOST_COPIES * COPY.size
     image, copies = bytearray(ALIGN), []
     for dest, content in pieces:

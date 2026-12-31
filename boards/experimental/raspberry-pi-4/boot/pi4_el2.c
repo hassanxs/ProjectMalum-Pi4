@@ -46,7 +46,7 @@
 /* What pack_pi4.py makes and the firmware loads as initramfs: a plan, then the pieces. */
 #define STAGE_PA   0x10000000ULL
 #define PLAN_MAGIC 0x4D344950u /* "PI4M" */
-#define PLAN_MOST  6u
+#define PLAN_MOST  32u
 struct pi4_copy { uint64_t dest, offset, bytes; };
 struct pi4_plan { uint32_t magic, count; uint64_t entry, boot_args; struct pi4_copy copy[PLAN_MOST]; };
 #define MALUM_HVC_PT_ATOMIC 0x77770010ULL /* an atomic on a page table (shadow_mmu_lse_hvc) */

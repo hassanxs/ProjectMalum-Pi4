@@ -12,6 +12,13 @@
  */
 #include "el0_translate.h"
 #include "fcma_emulate.h"
+#ifdef MALUM_V8_0_EL0 /* ARMv8.0 cores (the Pi 4's Cortex-A72): see the block before the SMP race guard below */
+#define MALUM_V8_0_CRYPTO_EL0
+#include "v8_0_crypto.h"
+#define MALUM_V8_0_SIMD_EL0
+#include "v8_0_simd.h"
+#include "v8_0_el0_atomics.h"
+#endif
 
 /* thread->translated bit 0 (vma2 26B131): set for Rosetta 2 (x86_64) threads; the EL0 vectors test it too. */
 #define VMA2_THREAD_TRANSLATED_OFF 0x120u
@@ -155,6 +162,24 @@ static int el0_store(arm_saved_state64_t *ss, uint64_t va, uint32_t n, uint64_t 
         *p = (uint8_t)(v >> (8u * i));
     }
     return 0;
+}
+
+/* tier1_emulate(), and on ARMv8.0 cores the LDAR that tier1_rewrite_word() makes of an LDAPR, for a page that
+ * can't be rewritten. */
+static int tier1_emulate_any(arm_saved_state64_t *ss, uint32_t repl) {
+#ifdef MALUM_V8_0_EL0
+    if ((repl & 0x3ffffc00u) == 0x08dffc00u) {
+        const uint32_t nbytes = 1u << ((repl >> 30) & 3u), rn = (repl >> 5) & 31u, rt = repl & 31u;
+        uint64_t val = 0;
+        const int lrc = el0_load(ss, get_reg_sp(ss, rn), nbytes, &val);
+        if (lrc != 0) return lrc;
+        __asm__ volatile("dmb ish" ::: "memory");
+        set_reg(ss, rt, val);
+        ss->pc += 4ULL;
+        return SHIM_HANDLED;
+    }
+#endif
+    return tier1_emulate(ss, repl);
 }
 
 /* Trap census (boot-arg malum_trapstat=1, drivers/bcm2712/trap_census.cpp).
@@ -436,7 +461,7 @@ static int shim_translate(arm_saved_state64_t *ss, uint64_t pc, struct shim_note
             if (par_w & 1ULL) {
                 if (repl == 0xd5033fdfu) __asm__ volatile("isb" ::: "memory");
                 note->disp = CENSUS_EMUL_TIER1;
-                return tier1_emulate(ss, repl);
+                return tier1_emulate_any(ss, repl);
             }
             *(volatile uint32_t *)kva = repl;
             flush_code_word(kva);
@@ -454,7 +479,7 @@ static int shim_translate(arm_saved_state64_t *ss, uint64_t pc, struct shim_note
         if (cnt < 0) {
             if (repl == 0xd5033fdfu) __asm__ volatile("isb" ::: "memory");
             note->disp = CENSUS_EMUL_TIER1;
-            return tier1_emulate(ss, repl);
+            return tier1_emulate_any(ss, repl);
         }
         flush_code_page(kva_page, pc & ~0x3fffULL);
         note->disp = CENSUS_PAGE_REWRITE;
@@ -576,6 +601,81 @@ static int shim_translate(arm_saved_state64_t *ss, uint64_t pc, struct shim_note
         const uint32_t words = (uint32_t)(0x1000ULL - (pc & 0xfffULL)) / 4u;
         if (fcma_run_emulate(ss, (const volatile uint32_t *)kva, words) == SHIM_HANDLED) return SHIM_HANDLED;
     }
+
+#ifdef MALUM_V8_0_EL0
+    /* ARMv8.0 cores (the Pi 4's Cortex-A72) lack what every Apple chip has and user space uses without asking. From
+     * Pumila's Pi 3 port (github.com/msfbeast/pumila, malum-xlate/malum_el1_shim.c at 065b68e, MALUM_PI3, MIT). The
+     * cryptography core is v8_crypto_exec() in the EL1 handlers' slot, the SIMD one v8_simd_exec() in a slot of its
+     * own (inject_el1_shim.py, V8_0_SIMD_VA), as are the LSE helpers v8_el0_*(): the shim has no room for them. */
+    if (v8_crypto_emulate(ss, w) == SHIM_HANDLED) return SHIM_HANDLED; /* AES, SHA-1, SHA-256, PMULL */
+    /* FEAT_DotProd, FEAT_RDM, FEAT_FP16, with the ones that follow in the same 4 KiB */
+    if (v8_simd_run_emulate(ss, (const volatile uint32_t *)kva, (uint32_t)(0x1000ULL - (pc & 0xfffULL)) / 4u) ==
+        SHIM_HANDLED)
+        return SHIM_HANDLED;
+    /* FEAT_LRCPC: LDAPR is a load-acquire that may pass earlier store-releases; LDAR's stronger order does as well. */
+    if ((w & 0x3ffffc00u) == 0x38bfc000u) {
+        const uint32_t nbytes = 1u << ((w >> 30) & 3u), rn = (w >> 5) & 31u, rt = w & 31u;
+        uint64_t val = 0;
+        const int lrc = el0_load(ss, get_reg_sp(ss, rn), nbytes, &val);
+        if (lrc != 0) return lrc;
+        __asm__ volatile("dmb ish" ::: "memory");
+        set_reg(ss, rt, val);
+        ss->pc = pc + 4ULL;
+        return SHIM_HANDLED;
+    }
+    /* FEAT_LSE: CASP, CAS, SWP, LDADD..LDUMIN, on the kernel's alias of the user memory. el0_resolve(..., write = 1)
+     * first lets copy-on-write, faults and permissions take their course. */
+    if ((w & 0xbfa07c00u) == 0x08207c00u) {
+        const uint32_t rs = (w >> 16) & 31u, rn = (w >> 5) & 31u, rt = w & 31u;
+        if ((rs & 1u) == 0u && (rt & 1u) == 0u) {
+            const uint32_t reg_bytes = ((w >> 30) & 1u) ? 8u : 4u;
+            uint64_t kvap[2], old0 = 0, old1 = 0;
+            uint32_t len0 = 0;
+            const int rc = el0_resolve(ss, get_reg_sp(ss, rn), reg_bytes * 2u, 1, kvap, &len0);
+            if (rc != 0) return rc;
+#ifdef MALUM_V8_0_SMP
+            if (len0 < reg_bytes * 2u || (kvap[0] & (reg_bytes * 2u - 1u))) return SHIM_UNHANDLED;
+#endif
+            v8_el0_casp((volatile void *)kvap[0], (volatile void *)kvap[1], len0, reg_bytes, get_reg(ss, rs),
+                              get_reg(ss, rs + 1u), get_reg(ss, rt), get_reg(ss, rt + 1u), &old0, &old1);
+            set_reg(ss, rs, old0);
+            set_reg(ss, rs + 1u, old1);
+            ss->pc = pc + 4ULL;
+            return SHIM_HANDLED;
+        }
+    }
+    if ((w & 0x3fa07c00u) == 0x08a07c00u) {
+        const uint32_t bytes = 1u << ((w >> 30) & 3u), rs = (w >> 16) & 31u, rn = (w >> 5) & 31u, rt = w & 31u;
+        uint64_t kvap[2];
+        uint32_t len0 = 0;
+        const int rc = el0_resolve(ss, get_reg_sp(ss, rn), bytes, 1, kvap, &len0);
+        if (rc != 0) return rc;
+#ifdef MALUM_V8_0_SMP
+        if (len0 < bytes || (kvap[0] & (bytes - 1u))) return SHIM_UNHANDLED;
+#endif
+        set_reg(ss, rs, v8_el0_cas((volatile void *)kvap[0], (volatile void *)kvap[1], len0, bytes,
+                                         get_reg(ss, rs), get_reg(ss, rt)));
+        ss->pc = pc + 4ULL;
+        return SHIM_HANDLED;
+    }
+    if ((w & 0x3f20fc00u) == 0x38208000u || (w & 0x3f208c00u) == 0x38200000u) {
+        const uint32_t bytes = 1u << ((w >> 30) & 3u);
+        const uint32_t opc = ((w & 0x3f20fc00u) == 0x38208000u) ? 8u : ((w >> 12) & 7u);
+        const uint32_t rs = (w >> 16) & 31u, rn = (w >> 5) & 31u, rt = w & 31u;
+        uint64_t kvap[2];
+        uint32_t len0 = 0;
+        const int rc = el0_resolve(ss, get_reg_sp(ss, rn), bytes, 1, kvap, &len0);
+        if (rc != 0) return rc;
+#ifdef MALUM_V8_0_SMP
+        if (len0 < bytes || (kvap[0] & (bytes - 1u))) return SHIM_UNHANDLED;
+#endif
+        const uint64_t old_v = v8_el0_rmw((volatile void *)kvap[0], (volatile void *)kvap[1], len0, bytes, opc,
+                                                get_reg(ss, rs));
+        set_reg(ss, rt, old_v);
+        ss->pc = pc + 4ULL;
+        return SHIM_HANDLED;
+    }
+#endif
 
     /* SMP race guard: another core may have just finished Tier-1 page rewriting
      * between this core's instruction fetch (which trapped on PAC/BTI/ECV) and
