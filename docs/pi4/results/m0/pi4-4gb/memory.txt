@@ -1,0 +1,9 @@
+$ free -b
+               total        used        free      shared  buff/cache   available
+Mem:      3980058624   669368320  2439098368    45670400   988766208  3310690304
+Swap:     2147479552           0  2147479552
+[exit 0]
+$ sh -c od -An -tx1 /proc/device-tree/memory@0/reg
+ 00 00 00 00 00 00 00 00 3b 40 00 00 00 00 00 00
+ 40 00 00 00 bc 00 00 00
+[exit 0]

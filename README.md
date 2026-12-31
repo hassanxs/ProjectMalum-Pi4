@@ -1,3 +1,9 @@
+> [!WARNING]
+> **Unofficial work-in-progress fork for the Raspberry Pi 4. Not usable yet.**
+> This branch ports [ProjectMalum](https://github.com/Cam396/ProjectMalum) to the Raspberry Pi 4. Apple's kernel starts
+> on the board but doesn't boot to a shell or desktop yet. For the working Raspberry Pi 5 project, use the
+> [official repository](https://github.com/Cam396/ProjectMalum). Status and plan: [docs/pi4](docs/pi4/README.md).
+
 <h1 align="center">
   <a href="docs/assets/logo/malum-light.svg#gh-light-mode-only"><img src="docs/assets/logo/malum-light.svg" alt="Malum" width="350"></a>
   <a href="docs/assets/logo/malum-dark.svg#gh-dark-mode-only"><img src="docs/assets/logo/malum-dark.svg" alt="Malum" width="350"></a>

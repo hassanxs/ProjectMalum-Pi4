@@ -1,0 +1,110 @@
+{
+ "files": [
+  {
+   "file": "dyld_shared_cache_arm64e",
+   "exec_words": 57344
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.01",
+   "exec_words": 32710656
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.02",
+   "exec_words": 57344
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.03",
+   "exec_words": 32620544
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.04",
+   "exec_words": 57344
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.05",
+   "exec_words": 32608256
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.06",
+   "exec_words": 69632
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.07",
+   "exec_words": 32608256
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.08",
+   "exec_words": 65536
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.09",
+   "exec_words": 32694272
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.10",
+   "exec_words": 53248
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.11",
+   "exec_words": 32518144
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.12",
+   "exec_words": 16384
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.13",
+   "exec_words": 32563200
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.14",
+   "exec_words": 20480
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.15",
+   "exec_words": 32591872
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.16",
+   "exec_words": 45056
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.17.dylddata",
+   "exec_words": 4096
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.18.dyldreadonly",
+   "exec_words": 4096
+  },
+  {
+   "file": "dyld_shared_cache_arm64e.19.dyldlinkedit",
+   "exec_words": 4096
+  }
+ ],
+ "words_scanned": 261369856,
+ "total": {
+  "LSE LD<op>/ST<op> (LDADD, LDCLR, LDEOR, LDSET, LD{S,U}{MAX,MIN})": 363903,
+  "LSE SWP": 5908,
+  "LSE CAS (B/H/W/X, any ordering)": 46538,
+  "LSE CASP (pair)": 984,
+  "LRCPC LDAPR": 57449,
+  "LRCPC2 LDAPUR/STLUR (ARMv8.4)": 17707,
+  "PAN: MSR PAN, #imm": 0,
+  "PAN: MRS/MSR PAN register": 0,
+  "UAO: MSR UAO, #imm or register": 0,
+  "SSBS: MSR SSBS, #imm": 0,
+  "DC CVAP / CVADP": 0,
+  "AT S1E1RP/S1E1WP (ARMv8.2)": 0,
+  "AT (all other address translations)": 1,
+  "TLBI range or outer-shareable (ARMv8.4)": 0,
+  "Crypto AES (AESE/AESD/AESMC/AESIMC)": 6421,
+  "Crypto SHA1/SHA256": 2254,
+  "Crypto PMULL/PMULL2 64-bit": 900,
+  "Crypto SHA512/SHA3/SM3/SM4": 10672,
+  "DotProd SDOT/UDOT": 2469,
+  "RDM SQRDMLAH/SQRDMLSH": 1181,
+  "FP16 scalar (approx.)": 10994,
+  "FP16 vector (approx.)": 29461,
+  "JSCVT FJCVTZS": 1142
+ }
+}
