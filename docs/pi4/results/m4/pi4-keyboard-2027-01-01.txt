@@ -1,0 +1,24 @@
+# Raspberry Pi 4 (8 GB), 2027-01-01: the Raspberry Pi keyboard (04d9:0006, behind its own hub behind the VL805's) under macOS 27.2.1.
+# Keys pressed: a, b, c, Caps Lock, Caps Lock, Enter. HIDREP (malum_hid_log=64): dev = what the controller wrote, cpu = what a cached read
+# saw before the fix invalidated the line. The single letters are the console's echo of what macOS received.
+[MALUM-USB] xHCI0 port 1 speed=3 slot=1 VID:PID=2109:3431 class=9
+[MALUM-USB] xHCI0 port 1 speed=3 slot=2 VID:PID=05e3:0610 class=9
+[MALUM-USB] xHCI0 port 1 speed=2 slot=3 VID:PID=04d9:0006 class=0
+[MALUM-USB] xHCI0 slot=3 if#0 class=0x03(HID) sub=0x01 proto=0x01
+[MALUM-USB] Published native IOHIDDevice (Keyboard vid=0x04d9 pid=0x0006 repDesc=65B) -> WindowServer!
+[MALUM-USB] xHCI0 slot=3 if#1 class=0x03(HID) sub=0x00 proto=0x00
+[MALUM-USB] Published native IOHIDDevice (HID vid=0x04d9 pid=0x0006 repDesc=59B) -> WindowServer!
+[MALUM-USB] xHCI0 slot=3 ep=3: first HID report
+[MALUM-USB] HIDREP xHCI0 slot=3 ep=3 len=8 dev 00 00 04 00 00 00 00 00 | cpu 00 00 04 00 00 00 00 00
+a[MALUM-USB] HIDREP xHCI0 slot=3 ep=3 len=8 dev 00 00 00 00 00 00 00 00 | cpu 00 00 04 00 00 00 00 00
+[MALUM-USB] HIDREP xHCI0 slot=3 ep=3 len=8 dev 00 00 05 00 00 00 00 00 | cpu 00 00 00 00 00 00 00 00
+b[MALUM-USB] HIDREP xHCI0 slot=3 ep=3 len=8 dev 00 00 00 00 00 00 00 00 | cpu 00 00 05 00 00 00 00 00
+[MALUM-USB] HIDREP xHCI0 slot=3 ep=3 len=8 dev 00 00 06 00 00 00 00 00 | cpu 00 00 06 00 00 00 00 00
+c[MALUM-USB] HIDREP xHCI0 slot=3 ep=3 len=8 dev 00 00 00 00 00 00 00 00 | cpu 00 00 06 00 00 00 00 00
+[MALUM-USB] HIDREP xHCI0 slot=3 ep=3 len=8 dev 00 00 39 00 00 00 00 00 | cpu 00 00 00 00 00 00 00 00
+[MALUM-USB] HIDREP xHCI0 slot=3 ep=3 len=8 dev 00 00 00 00 00 00 00 00 | cpu 00 00 00 00 00 00 00 00
+[MALUM-USB] HIDREP xHCI0 slot=3 ep=3 len=8 dev 00 00 39 00 00 00 00 00 | cpu 00 00 00 00 00 00 00 00
+[MALUM-USB] HIDREP xHCI0 slot=3 ep=3 len=8 dev 00 00 00 00 00 00 00 00 | cpu 00 00 39 00 00 00 00 00
+[MALUM-USB] HIDREP xHCI0 slot=3 ep=3 len=8 dev 00 00 28 00 00 00 00 00 | cpu 00 00 00 00 00 00 00 00
+[MALUM-USB] HIDREP xHCI0 slot=3 ep=3 len=8 dev 00 00 00 00 00 00 00 00 | cpu 00 00 28 00 00 00 00 00
+# echoed: abc
