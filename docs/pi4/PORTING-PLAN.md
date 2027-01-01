@@ -530,6 +530,25 @@ the root shell runs commands typed on the serial console: `uname -a` (Darwin 27.
 - Left from M3 for later: SIMD emulation test (Pumila's is macOS-only), the Pi 4 kext above `0x…8D90000`, fewer TVM
   traps, 24 MHz CNTFRQ armstub, memory above 3 GB.
 
+#### Before M4, 2027-01-01: speed, console, kext (commits `4d28429`, `ca07509`, `7896d9c`)
+
+- **Speed** (benchmark: 200 `fork`/`exec` of `/bin/echo` from the RAM-disk shell, board): **202 s → 73 s** (2.8×).
+  Found with an EL2 trap census (traps by kind with EL2's time, MSR/MRS by register) and PMU counters EL2 keeps
+  (`MDCR_EL2.HPMN = 2`: cycles at EL1/EL0/EL2, undefined-instruction exceptions), and a sampler of the EL1
+  emulation's sites (HVC `0x77770024`). Fixes: XNU's PAC-key `SCTLR_EL1` writes on every EL0 entry/exit skipped
+  (MSR traps 4.2 M → 0.2 M); Pumila's `lse_inline` (93 kernel sites → LL/SC veneers) and `lse_fast.S` (user atomics
+  in the EL0 vector); corecrypto's `AccelerateCrypto_SHA256_compress` → a C SHA-256 (it ran SHA-256 instructions, each
+  emulated; code signing hashes every page). Emulated instructions per run 234 M → 19 M. Left: ~0.38 s per process
+  (user+sys, CPU-bound), a long tail of kernel atomics over hundreds of sites: next would be EL2 patching hot sites
+  at run time into a veneer pool (FairPlay's dead `__TEXT_EXEC` below `0x…8D00000` has room, around its constructors).
+- **Console:** EL2 lines no longer interleave (a per-line lock once EL2's MMU is on).
+- **Kext skeleton:** `boards/experimental/raspberry-pi-4/board.toml` (`cpu = "cortex-a72"`,
+  `kext_text_at = "0xfffffe0008d90000"`, new optional board fields; the Pi 5's build unchanged) and
+  `kext/pi4_entry.cpp`. On the board: `[MALUM-PI4] kext loaded; GIC-400 distributor answers (IIDR 0x0200143B)`.
+- For M4: map the PCIe outbound window (`0x6_0000_0000`) in stage 2 and EL2; BCM2711 PCIe bring-up (a relative of
+  the BCM2712's, `drivers/bcm2712/pcie_bcm2712.cpp`); VL805 firmware via the VideoCore mailbox; then Apple's XHCI +
+  USB mass storage, or upstream's own `xhci_rp1` / `usb_storage_rp1` adapted.
+
 ### M4. Storage and USB (about 1–2 months)
 
 - `drivers/experimental/bcm2711/`: EMMC2 SDHCI (start from `sdhci_bcm2712.cpp`; the controller family is the same,
