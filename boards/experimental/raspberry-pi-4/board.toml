@@ -11,7 +11,9 @@ drivers = ["bcm2712", "rp1"]
 
 sources = [
     "pi4_entry.cpp",
+    "pi4_mailbox.cpp",
     "pi4_pcie.cpp",
+    "pi4_fb.cpp",
     "pi4_boot_device.cpp",
     "pi4_usb.cpp",
     "usb_storage_rp1.cpp",

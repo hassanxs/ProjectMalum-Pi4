@@ -5,6 +5,7 @@
 
 #include "boot_device.hpp"
 #include "nvram_controller.hpp"
+#include "pi4_fb.hpp"
 #include "pi4_pcie.hpp"
 #include "trap_census.hpp"
 #include "usb_storage_rp1.hpp"
@@ -43,6 +44,19 @@ extern "C" int malum_pi5_before_find_bsd_root(char *name, unsigned int name_size
     if (malum::pi4::bring_up_usb3() != 0u) {
         const bool usb = malum::xhci::register_usb();
         kpi_IOLog(usb ? "[MALUM-PI4] USB 3 (VL805) driver started\n" : "[MALUM-PI4] USB 3 driver did not start\n");
+    }
+    /* The screen: the firmware's framebuffer, checked by writing a pattern and reading it back. */
+    malum::pi4::Framebuffer fb{};
+    if (malum::pi4::alloc_framebuffer(1920u, 1080u, fb)) {
+        const uintptr_t va = kpi_ml_io_map(fb.pa & ~0xfffULL, (fb.bytes + 0xfffu) & ~0xfffu);
+        if (va) {
+            auto *px = reinterpret_cast<volatile uint32_t *>(va + (fb.pa & 0xfffu));
+            for (uint32_t y = 0; y < fb.height; ++y)
+                for (uint32_t x = 0; x < fb.width; ++x)
+                    px[y * (fb.pitch / 4u) + x] = 0xff000000u | ((x * 255u / fb.width) << 16) | ((y * 255u / fb.height) << 8);
+            malum::klog("[MALUM-PI4-FB] test pattern written; corner pixels read back 0x%08x 0x%08x\n", px[0],
+                      px[(fb.height - 1u) * (fb.pitch / 4u) + fb.width - 1u]);
+        }
     }
     const int status = kpi_IOFindBSDRoot(name, name_size, device, flags);
     uint64_t root_id = 0u;

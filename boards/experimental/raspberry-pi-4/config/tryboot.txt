@@ -10,6 +10,11 @@ kernel_address=0x80000
 # The kernel line the firmware puts in its device tree (/chosen bootargs), where the kext looks for the startup
 # partition: root=PARTUUID=<GUID of the APFS partition on the USB disk>. A RAM-disk image ignores it.
 cmdline=malum/cmdline.txt
+# macOS's screen is the firmware's framebuffer (kext/pi4_fb.cpp): HDMI 0 in 1080p60 (CEA mode 16) even with no
+# monitor attached, so the firmware hands one out either way.
+hdmi_force_hotplug=1
+hdmi_group=1
+hdmi_mode=16
 arm_64bit=1
 os_check=0
 auto_initramfs=0

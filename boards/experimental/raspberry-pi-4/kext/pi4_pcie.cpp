@@ -11,6 +11,7 @@
  * load its firmware (mailbox tag 0x00030058, NOTIFY_XHCI_RESET, with the device's bus/device/function). */
 
 #include "pi4_pcie.hpp"
+#include "pi4_mailbox.hpp"
 
 namespace malum::pi4 {
 
@@ -40,15 +41,6 @@ constexpr uint32_t kHdSerdesIddq = 1u << 27, kHdL1ssEnable = 1u << 21;
 constexpr uint32_t kVl805Id = 0x34831106u; /* device 0x3483, vendor VIA 0x1106 */
 constexpr uint32_t kVl805Bdf = 1u << 20;   /* bus 1, device 0, function 0 */
 
-/* VideoCore mailbox 0 (ARM reads) and 1 (ARM writes), bcm2711.dtsi mailbox@7e00b880. */
-constexpr uint64_t kMboxPa = 0xFE00B880ULL;
-constexpr uint32_t kMbox0Read = 0x00u, kMbox0Status = 0x18u, kMbox1Write = 0x20u, kMbox1Status = 0x38u;
-constexpr uint32_t kMboxFull = 0x80000000u, kMboxEmpty = 0x40000000u;
-constexpr uint32_t kMboxPropChannel = 8u;
-/* One page the kernel doesn't use (below the packed image the firmware loads at 0x10000000, above the EL2 arena),
- * below 1 GiB so the VideoCore reaches it at 0xC0000000 + pa. */
-constexpr uint64_t kMboxBufPa = 0x0C000000ULL;
-constexpr uint32_t kVcBusAlias = 0xC0000000u;
 constexpr uint32_t kTagNotifyXhciReset = 0x00030058u;
 
 void rmw(MmioRegion &r, uint32_t off, uint32_t clear, uint32_t set) noexcept {
@@ -70,29 +62,6 @@ void ep_wr32(MmioRegion &rc, uint32_t off, uint32_t val) noexcept {
     rc.wr32(kExtCfgIndex, kVl805Bdf);
     (void)rc.rd32(kExtCfgIndex);
     rc.wr32(kExtCfgData + (off & 0xffcu), val);
-}
-
-/* One property-interface call with a single tag of one 32-bit value. Returns true when the firmware answered. */
-bool mbox_tag_u32(uint32_t tag, uint32_t value, uint32_t &answer) noexcept {
-    MmioRegion mbox{}, buf{};
-    if (!mbox.map(kMboxPa, 0x40u) || !buf.map(kMboxBufPa, 0x1000u)) return false;
-    const uint32_t words[] = {9u * 4u, 0u, tag, 4u, 0u, value, 0u, 0u, 0u};
-    for (uint32_t i = 0; i < 9u; ++i) buf.wr32(i * 4u, words[i]);
-    while (!(mbox.rd32(kMbox0Status) & kMboxEmpty)) (void)mbox.rd32(kMbox0Read);
-    for (uint32_t us = 0; mbox.rd32(kMbox1Status) & kMboxFull; us += 10u) {
-        if (us > 100000u) return false;
-        udelay(10u);
-    }
-    const uint32_t msg = (kVcBusAlias | static_cast<uint32_t>(kMboxBufPa)) | kMboxPropChannel;
-    mbox.wr32(kMbox1Write, msg);
-    for (uint32_t us = 0; us <= 2000000u; us += 50u) {
-        if (!(mbox.rd32(kMbox0Status) & kMboxEmpty) && mbox.rd32(kMbox0Read) == msg) {
-            answer = buf.rd32(5u * 4u);
-            return buf.rd32(4u) == 0x80000000u;
-        }
-        udelay(50u);
-    }
-    return false;
 }
 
 uint64_t g_xhci_base = 0u;
