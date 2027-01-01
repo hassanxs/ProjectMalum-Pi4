@@ -6,6 +6,7 @@
 #include "boot_device.hpp"
 #include "nvram_controller.hpp"
 #include "pi4_accel.hpp"
+#include "eth_rp1_macb.hpp"
 #include "pi4_display.hpp"
 #include "pi4_fb.hpp"
 #include "pi4_pcie.hpp"
@@ -59,6 +60,8 @@ extern "C" int malum_pi5_before_find_bsd_root(char *name, unsigned int name_size
             malum::klog("[MALUM-PI4-FB] test pattern written; corner pixels read back 0x%08x 0x%08x\n", px[0],
                       px[(fb.height - 1u) * (fb.pitch / 4u) + fb.width - 1u]);
         }
+        /* Before the display: WindowServer waits for TimeSync, which needs an Ethernet interface. */
+        malum::eth::register_timesync_ethernet_stub();
         if (malum::pi4::start_display()) (void)malum::pi4::register_cpu_accelerator();
     }
     const int status = kpi_IOFindBSDRoot(name, name_size, device, flags);

@@ -12,12 +12,13 @@ struct Rect {
 struct Layer {
     bool updated = false;
     const uint32_t *pixels = nullptr; // null on disable
-    uint32_t stride = 0;
+    uint32_t stride = 0; // in words
     Rect from{}, to{};
+    bool half = false; // RGhA: four 16-bit floats, two words per pixel
 
     bool valid(unsigned width, unsigned height, uint64_t bytes, bool pointer) const noexcept {
         if (!pixels || reinterpret_cast<uintptr_t>(pixels) % 4 || !width || !height || width > 4096 ||
-            height > 2560 || stride < width || uint64_t(stride) * 4 * height > bytes)
+            height > 2560 || stride < width * (half ? 2u : 1u) || uint64_t(stride) * 4 * height > bytes)
             return false;
         if (from.x < 0 || from.y < 0 || from.width <= 0 || from.height <= 0 ||
             int64_t(from.x) + from.width > width || int64_t(from.y) + from.height > height)

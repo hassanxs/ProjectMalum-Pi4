@@ -88,7 +88,7 @@ IOReturn mfb_uc_registerNotificationPort(void *self, void *port, uint32_t type, 
 }
 
 // An owner-scoped lookup retains the surface and its map until the copy finishes.
-// Only single-plane, word-aligned BGRA is accepted. No physical buffer is exported.
+// Only single-plane, word-aligned BGRA is accepted (and RGhA, where the board defines MALUM_IOMFB_HALF). No physical buffer is exported.
 struct Mapping {
     IOSurface *surface = nullptr;
     IOMemoryMap *map = nullptr;
@@ -109,16 +109,22 @@ struct Mapping {
     }
     bool read(MfbUcState &st, uint32_t sid, Layer &layer, bool pointer) noexcept {
         if (!surface && !lookup(st, sid)) return false;
-        if (kpi_IOSurface_getPixelFormat(surface) != 0x42475241 || kpi_IOSurface_getBytesPerElement(surface) != 4) {
+        const auto format = kpi_IOSurface_getPixelFormat(surface);
+        const auto element = kpi_IOSurface_getBytesPerElement(surface);
+#ifdef MALUM_IOMFB_HALF
+        /* The board's present() converts four 16-bit floats (what WindowServer draws with a CPU Metal device). */
+        layer.half = format == 0x52476841 && element == 8;
+#endif
+        if (!layer.half && (format != 0x42475241 || element != 4)) {
             static bool logged;
             if (!__atomic_exchange_n(&logged, true, __ATOMIC_RELAXED))
                 klog("[RK3588-HDMI] surface %u: pixel format 0x%08x, %u bytes per element, not BGRA\n", sid,
-                     kpi_IOSurface_getPixelFormat(surface), kpi_IOSurface_getBytesPerElement(surface));
+                     format, element);
             return false;
         }
         auto *memory = kpi_IOSurface_getMemoryDescriptor(surface);
         const auto row = kpi_IOSurface_getBytesPerRow(surface);
-        if (!memory || row % 4 || row > 65536 || kpi_IOMemoryDescriptor_getLength(memory) > (256u << 20))
+        if (!memory || row % (layer.half ? 8 : 4) || row > 65536 || kpi_IOMemoryDescriptor_getLength(memory) > (256u << 20))
             return false;
         map = kpi_IOMemoryDescriptor_map(memory, 0);
         if (!map) return false;
@@ -430,6 +436,37 @@ IOReturn mfb_newUserClient4(void *self, task_t owning_task, void *sec, uint32_t 
     return mfb_newUserClient5(self, owning_task, sec, type, nullptr, handler);
 }
 
+#ifdef MALUM_IOMFB_TRACE
+/* Bring-up aid (the Raspberry Pi 4 defines it): logs each program that opens the service and the first call of each
+ * method, to see how far WindowServer gets without its own log. */
+uint64_t g_trace_seen[4];
+IOReturn mfb_uc_externalMethod_traced(void *self, uint32_t selector, IOExternalMethodArguments *args,
+                                      IOExternalMethodDispatch *d, OSObject *t, void *r) noexcept {
+    const IOReturn ret = mfb_uc_externalMethod(self, selector, args, d, t, r);
+    const uint64_t bit = 1ULL << (selector & 63u);
+    if (selector >= 256u || !(g_trace_seen[selector >> 6] & bit)) {
+        if (selector < 256u) g_trace_seen[selector >> 6] |= bit;
+        klog("[RK3588-HDMI] method %u -> 0x%x (uid %u)\n", selector, ret, kpi_kauth_getuid());
+    }
+    return ret;
+}
+IOReturn mfb_newUserClient5_traced(void *self, task_t owning_task, void *sec, uint32_t type, OSDictionary *props,
+                                   IOUserClient **handler) noexcept {
+    const IOReturn ret = mfb_newUserClient5(self, owning_task, sec, type, props, handler);
+    klog("[RK3588-HDMI] user client type %u for uid %u -> 0x%x\n", type, kpi_kauth_getuid(), ret);
+    return ret;
+}
+IOReturn mfb_newUserClient4_traced(void *self, task_t owning_task, void *sec, uint32_t type,
+                                   IOUserClient **handler) noexcept {
+    const IOReturn ret = mfb_newUserClient4(self, owning_task, sec, type, handler);
+    klog("[RK3588-HDMI] user client type %u for uid %u -> 0x%x (4)\n", type, kpi_kauth_getuid(), ret);
+    return ret;
+}
+#define MFB_TRACED(fn) fn##_traced
+#else
+#define MFB_TRACED(fn) fn
+#endif
+
 bool publish_attributes_and_timings(IOService *mfb) noexcept {
     if (OSObject *tr = kpi_OSDictionary_withCapacity(2)) {
         dict_set_str(tr, "Upstream", "HDMI");
@@ -527,12 +564,12 @@ bool register_iomfb(IOService *prov) noexcept {
     set_vslot(g_mfb_uc_vptr, kpi::kSlotGetMetaClass, mfb_uc_get_meta);
     set_vslot(g_mfb_uc_vptr, kpi::kSlotUCInitWithTask4, mfb_uc_initWithTask4);
     set_vslot(g_mfb_uc_vptr, kpi::kSlotUCClientClose, mfb_uc_clientClose);
-    set_vslot(g_mfb_uc_vptr, kpi::kSlotUCExternalMethod, mfb_uc_externalMethod);
+    set_vslot(g_mfb_uc_vptr, kpi::kSlotUCExternalMethod, MFB_TRACED(mfb_uc_externalMethod));
     set_vslot(g_mfb_uc_vptr, kpi::kSlotUCRegisterNotificationPort, mfb_uc_registerNotificationPort);
 
     set_vslot(g_mfb_vptr, kpi::kSlotGetMetaClass, mfb_get_meta);
-    set_vslot(g_mfb_vptr, kpi::kSlotNewUserClient5, mfb_newUserClient5);
-    set_vslot(g_mfb_vptr, kpi::kSlotNewUserClient4, mfb_newUserClient4);
+    set_vslot(g_mfb_vptr, kpi::kSlotNewUserClient5, MFB_TRACED(mfb_newUserClient5));
+    set_vslot(g_mfb_vptr, kpi::kSlotNewUserClient4, MFB_TRACED(mfb_newUserClient4));
     set_vslot(g_mfb_vptr, kpi::kSlotMfbDisplayWidth, mfb_display_width);
     set_vslot(g_mfb_vptr, kpi::kSlotMfbDisplayHeight, mfb_display_height);
     set_vslot(g_mfb_vptr, kpi::kSlotMfbGetDisplaySize, mfb_get_display_size);

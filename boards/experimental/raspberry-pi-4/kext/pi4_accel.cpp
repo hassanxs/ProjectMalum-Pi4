@@ -48,20 +48,28 @@ IOReturn uc_clientClose(void *self) noexcept {
     kpi_IOService_terminate(static_cast<IOService *>(self), 0u);
     return kIOReturnSuccess;
 }
-IOReturn uc_clientMemoryForType(void *, uint32_t, IOOptionBits *, IOMemoryDescriptor **) noexcept {
+uint32_t g_logged = 0; /* bring-up log: the first calls only */
+IOReturn uc_clientMemoryForType(void *, uint32_t type, IOOptionBits *, IOMemoryDescriptor **) noexcept {
+    if (g_logged < 16u && ++g_logged) klog("[MALUM-PI4-GPU] clientMemoryForType %u: refused\n", type);
     return kIOReturnBadArgument;
 }
-IOReturn uc_externalMethod(void *, uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch *, OSObject *,
-                           void *) noexcept {
+IOReturn uc_externalMethod(void *, uint32_t selector, IOExternalMethodArguments *, IOExternalMethodDispatch *,
+                           OSObject *, void *) noexcept {
+    if (g_logged < 16u && ++g_logged) klog("[MALUM-PI4-GPU] method %u: unsupported\n", selector);
     return kIOReturnUnsupported; /* no GPU: the CPU plug-in draws without it */
 }
 
 IOReturn svc_newUserClient5(void *self, task_t owning_task, void *security_id, uint32_t type,
                             OSDictionary *properties, IOUserClient **handler) noexcept {
-    if (!owning_task || type != 0u) return kIOReturnBadArgument;
-    return clients.open(static_cast<IOService *>(self), handler, [&](IOService *client) {
+    if (!owning_task || type != 0u) {
+        klog("[MALUM-PI4-GPU] user client type %u refused\n", type);
+        return kIOReturnBadArgument;
+    }
+    const IOReturn ret = clients.open(static_cast<IOService *>(self), handler, [&](IOService *client) {
         return uc_initWithTask4(client, owning_task, security_id, type, properties);
     });
+    klog("[MALUM-PI4-GPU] user client for uid %u -> 0x%x\n", kpi_kauth_getuid(), ret);
+    return ret;
 }
 IOReturn svc_newUserClient4(void *self, task_t owning_task, void *security_id, uint32_t type,
                             IOUserClient **handler) noexcept {

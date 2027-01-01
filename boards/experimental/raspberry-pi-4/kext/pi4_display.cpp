@@ -27,6 +27,44 @@ Layer pointer{};        /* the pointer as last drawn (its pixels only valid duri
 Rect drawn{};           /* where it is on the screen, clipped; width 0: not drawn */
 uint32_t *pointer_copy; /* its pixels, kMostPointer x kMostPointer */
 
+uint8_t *half_byte; /* 16-bit float (0..1) -> 0..255, all 65536 values; anything else clamps, NaN is 0 */
+
+void make_half_table() noexcept {
+    for (uint32_t h = 0; h < 65536u; ++h) {
+        uint32_t v;
+        if (h & 0x8000u) v = 0;                                   /* negative */
+        else if (h >= 0x7c01u) v = 0;                             /* NaN */
+        else if (h >= 0x3c00u) v = 255;                           /* 1 and more */
+        else {
+            const uint32_t e = h >> 10, m = (h & 0x3ffu) | (e ? 0x400u : 0u);
+            const uint32_t shift = 25u - (e ? e : 1u);            /* value = m / 2^shift */
+            v = (m * 255u + (1u << (shift - 1u))) >> shift;
+        }
+        half_byte[h] = uint8_t(v);
+    }
+}
+
+/* One row of RGhA (R, G, B, A as 16-bit floats) to opaque BGRA. */
+void half_row(uint32_t *out, const uint64_t *in, uint32_t width) noexcept {
+    uint64_t last = 0;
+    uint32_t converted = 0xff000000u;
+    for (uint32_t x = 0; x < width; ++x) {
+        const uint64_t p = in[x];
+        if (p != last) { /* neighbours are often equal */
+            last = p;
+            converted = 0xff000000u | uint32_t(half_byte[p & 0xffffu]) << 16 |
+                        uint32_t(half_byte[(p >> 16) & 0xffffu]) << 8 | half_byte[(p >> 32) & 0xffffu];
+        }
+        out[x] = converted;
+    }
+}
+
+/* Straight-alpha variant for the pointer: keeps alpha. */
+uint32_t half_pixel(uint64_t p) noexcept {
+    return uint32_t(half_byte[(p >> 48) & 0xffffu]) << 24 | uint32_t(half_byte[p & 0xffffu]) << 16 |
+           uint32_t(half_byte[(p >> 16) & 0xffffu]) << 8 | half_byte[(p >> 32) & 0xffffu];
+}
+
 inline uint32_t *row(uint32_t y) noexcept {
     return reinterpret_cast<uint32_t *>(fb + uint64_t(y) * fb_pitch);
 }
@@ -76,10 +114,18 @@ void keep_pointer(const Layer &p) noexcept {
         pointer.pixels = nullptr;
         return;
     }
-    for (int32_t y = 0; y < p.from.height; ++y)
-        mem_copy(pointer_copy + uint64_t(y) * kMostPointer, p.pixels + (uint64_t(p.from.y) + y) * p.stride + p.from.x,
-                 uint64_t(p.from.width) * 4);
+    for (int32_t y = 0; y < p.from.height; ++y) {
+        uint32_t *to = pointer_copy + uint64_t(y) * kMostPointer;
+        if (p.half) {
+            const auto *in = reinterpret_cast<const uint64_t *>(p.pixels + (uint64_t(p.from.y) + y) * p.stride) +
+                             p.from.x;
+            for (int32_t x = 0; x < p.from.width; ++x) to[x] = half_pixel(in[x]);
+        } else {
+            mem_copy(to, p.pixels + (uint64_t(p.from.y) + y) * p.stride + p.from.x, uint64_t(p.from.width) * 4);
+        }
+    }
     pointer.pixels = pointer_copy;
+    pointer.half = false;
     pointer.stride = kMostPointer;
     pointer.from.x = pointer.from.y = 0;
 }
@@ -106,15 +152,23 @@ IOReturn present(const Frame &frame, uint64_t &ticks) noexcept {
         if (!main.pixels) {
             for (uint32_t i = 0; i < kMode.width * kMode.height; ++i) shadow[i] = frame.background;
         } else {
-            for (uint32_t y = 0; y < kMode.height; ++y)
-                mem_copy(shadow + uint64_t(y) * kMode.width,
-                         main.pixels + (uint64_t(main.from.y) + y) * main.stride + main.from.x,
-                         uint64_t(kMode.width) * 4);
+            for (uint32_t y = 0; y < kMode.height; ++y) {
+                if (main.half)
+                    half_row(shadow + uint64_t(y) * kMode.width,
+                             reinterpret_cast<const uint64_t *>(main.pixels + (uint64_t(main.from.y) + y) * main.stride) +
+                                 main.from.x,
+                             kMode.width);
+                else
+                    mem_copy(shadow + uint64_t(y) * kMode.width,
+                             main.pixels + (uint64_t(main.from.y) + y) * main.stride + main.from.x,
+                             uint64_t(kMode.width) * 4);
+            }
         }
         if (powered) show_desktop();
         if (!copy_timed) {
             copy_timed = true;
-            klog("[MALUM-PI4-DISPLAY] first desktop frame copied in %llu us\n", now_usec() - start);
+            klog("[MALUM-PI4-DISPLAY] first desktop frame copied in %llu us (%s)\n", now_usec() - start,
+                 main.half ? "RGhA converted" : "BGRA");
         }
     }
     if (frame.pointer.updated) keep_pointer(frame.pointer);
@@ -158,7 +212,10 @@ bool start_display() noexcept {
     hdmi::shadow = static_cast<uint32_t *>(kpi_IOMallocData(hdmi::kFrameBytes));
     hdmi::pointer_copy = static_cast<uint32_t *>(kpi_IOMallocData(4 * hdmi::kMostPointer * hdmi::kMostPointer));
     hdmi::lock = kpi_IOLockAlloc();
-    if (!map || !hdmi::shadow || !hdmi::pointer_copy || !hdmi::lock || !hdmi::init_notifications()) {
+    hdmi::half_byte = static_cast<uint8_t *>(kpi_IOMallocData(65536));
+    if (hdmi::half_byte) hdmi::make_half_table();
+    if (!map || !hdmi::shadow || !hdmi::pointer_copy || !hdmi::lock || !hdmi::half_byte ||
+        !hdmi::init_notifications()) {
         klog("[MALUM-PI4-DISPLAY] out of memory or mappings\n");
         return false;
     }
