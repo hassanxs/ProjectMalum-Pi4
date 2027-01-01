@@ -1152,6 +1152,31 @@ static const struct pi4_plan *load_plan(void) {
     return &copy;
 }
 
+/* The Apple device tree's /chosen "firmware-fdt" (pack_pi4.py reserves 16 zero bytes): the firmware's own device tree,
+ * <u64 pa, u64 size>, as the Pi 5's Stage-1 records it. boards/raspberry-pi-5/kext/boot_device.cpp reads
+ * root=PARTUUID= from its /chosen "bootargs" (cmdline.txt). The Apple tree is one of the plan's pieces; a property is
+ * a 32-byte name and a 32-bit length before its value. */
+static void record_firmware_fdt(const struct pi4_plan *plan, uint64_t dtb) {
+    if (!dtb || dtb >= 0x40000000ULL || (dtb & 7u) || fdt_be32(dtb) != 0xd00dfeedu) return;
+    static const char name[32] = "firmware-fdt";
+    for (uint32_t i = 0; i < plan->count; ++i) {
+        const struct pi4_copy *c = &plan->copy[i];
+        if (c->bytes > 0x100000u) continue; /* the kernel and the RAM disk */
+        for (uint64_t a = c->dest; a + 52u <= c->dest + c->bytes; a += 4) {
+            const volatile uint8_t *p = (const volatile uint8_t *)a;
+            uint32_t k = 0;
+            while (k < 32u && p[k] == (uint8_t)name[k]) ++k;
+            if (k < 32u || (*(const volatile uint32_t *)(a + 32) & 0x7fffffffu) != 16u) continue;
+            volatile uint64_t *v = (volatile uint64_t *)(a + 36);
+            v[0] = dtb;
+            v[1] = fdt_be32(dtb + 4);
+            __asm__ volatile("dc civac, %0\ndc civac, %1\ndsb sy" ::"r"(a + 36), "r"(a + 51) : "memory");
+            uart_puts("[PI4-EL2] firmware device tree recorded in /chosen firmware-fdt\n");
+            return;
+        }
+    }
+}
+
 void el2_main(uint64_t dtb) {
     /* A test start must come back by itself: 15 s, the countdown's most. The EL1 test resets earlier. */
     watchdog_set(15u << 16);
@@ -1202,6 +1227,7 @@ void el2_main(uint64_t dtb) {
     uart_puts("[PI4-EL2] shadow MMU on: stage 2 and EL2's MMU, 16 KiB guest tables shadowed in 4 KiB\n");
     const struct pi4_plan *plan = load_plan();
     if (plan) {
+        record_firmware_fdt(plan, dtb);
         el2_setup_cpu(0);
         uart_puts("[PI4-EL2] entering Apple's kernel at EL1 @ ");
         uart_hex(plan->entry);

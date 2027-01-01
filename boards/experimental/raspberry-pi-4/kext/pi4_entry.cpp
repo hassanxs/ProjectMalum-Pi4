@@ -3,9 +3,12 @@
  * (pi4_pcie.cpp), brought up before the kernel looks for its root disk. build_malum_kext.py puts a call to the first
  * function in the place of bsd_init()'s call to IOFindBSDRoot(), and wants the other three names as well. As drivers/experimental/rk3588/rk3588_entry.cpp does. */
 
+#include "boot_device.hpp"
 #include "pi4_pcie.hpp"
 #include "trap_census.hpp"
+#include "usb_storage_rp1.hpp"
 #include "vma2_kpi.hpp"
+#include "xhci_rp1.hpp"
 
 namespace {
 constexpr uint64_t kGicdBase = 0xFF841000u;  // GIC-400 distributor, in the BCM2711's low-peripheral mode
@@ -31,8 +34,20 @@ extern "C" int malum_pi5_before_find_bsd_root(char *name, unsigned int name_size
     } else {
         kpi_IOLog("[MALUM-PI4] kext loaded; the interrupt controller isn't the expected GIC-400\n");
     }
-    (void)malum::pi4::bring_up_usb3();
-    return kpi_IOFindBSDRoot(name, name_size, device, flags);
+    /* As the Pi 5's entry: the startup partition from root=PARTUUID= first, then the disks' drivers. */
+    malum::bootdev::init();
+    if (malum::pi4::bring_up_usb3() != 0u) {
+        const bool usb = malum::xhci::register_usb();
+        kpi_IOLog(usb ? "[MALUM-PI4] USB 3 (VL805) driver started\n" : "[MALUM-PI4] USB 3 driver did not start\n");
+    }
+    const int status = kpi_IOFindBSDRoot(name, name_size, device, flags);
+    uint64_t root_id = 0u;
+    if (name && name_size) {
+        root_id = malum::bootdev::root_resolved(name);
+        if (status == 0) malum::bootdev::publish_boot_uuid(root_id);
+    }
+    malum::bootdev::publish_other_disks(root_id, []() { malum::usb_stor::root_device_resolved(); });
+    return status;
 }
 
 /* kern.hv_vmm_present, which build_malum_kext.py sends here: what the kernel itself would have answered */

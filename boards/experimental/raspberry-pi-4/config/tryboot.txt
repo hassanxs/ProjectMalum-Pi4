@@ -7,6 +7,9 @@ kernel=malum/pi4_el2.img
 # Apple's kernel, packed by boot/pack_pi4.py; without this line the stub runs its EL1 test.
 initramfs malum/pi4_malum.img 0x10000000
 kernel_address=0x80000
+# The kernel line the firmware puts in its device tree (/chosen bootargs), where the kext looks for the startup
+# partition: root=PARTUUID=<GUID of the APFS partition on the USB disk>. A RAM-disk image ignores it.
+cmdline=malum/cmdline.txt
 arm_64bit=1
 os_check=0
 auto_initramfs=0

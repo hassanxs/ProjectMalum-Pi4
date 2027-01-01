@@ -6,10 +6,15 @@ boot = "pi-firmware"
 # 0xfffffe0008d90000, where the Pi 5's kext code starts, so this one starts after them.
 cpu = "cortex-a72"
 kext_text_at = "0xfffffe0008d90000"
-drivers = []
+# Their folders for the headers; this board builds only the files it names below.
+drivers = ["bcm2712", "rp1"]
 
 sources = [
     "pi4_entry.cpp",
     "pi4_pcie.cpp",
+    "pi4_boot_device.cpp",
+    "pi4_usb.cpp",
+    "usb_storage_rp1.cpp",
+    "osmetaclass_lock.cpp",
     "kext_runtime.cpp",
 ]

@@ -103,6 +103,9 @@ def device_tree(stock: bytes, trustcache_bytes: int, ramdisk_bytes: int = 0, *, 
         dt.put(chosen, name, struct.pack("<I", value))
     dt.set("/device-tree/memory", "reg", struct.pack("<QQ", PHYS_BASE, MEM_SIZE))
     dt.put(f"{chosen}/memory-map", "TrustCache", struct.pack("<QQ", TC_PA, trustcache_bytes))
+    # The firmware's device tree, <u64 pa, u64 size>: the EL2 stub fills it in (pi4_el2.c, record_firmware_fdt), the
+    # kext reads root=PARTUUID= from its /chosen bootargs (boards/raspberry-pi-5/kext/boot_device.cpp).
+    dt.put(chosen, "firmware-fdt", bytes(16))
     if ramdisk_bytes:
         dt.put(chosen, "boot-ramdmg-size", struct.pack("<Q", ramdisk_bytes))
         dt.put(chosen, "boot-ramdmg-extents", struct.pack("<QQ", RD_PA, ramdisk_bytes))

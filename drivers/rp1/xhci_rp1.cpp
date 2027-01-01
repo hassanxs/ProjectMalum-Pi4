@@ -32,8 +32,15 @@ namespace malum::xhci {
 
 namespace {
 
+/* MALUM_XHCI_VL805: the Raspberry Pi 4's one VIA VL805 behind the BCM2711's PCIe instead of the RP1's two DWC3
+ * hosts (boards/experimental/raspberry-pi-4/kext/pi4_usb.cpp, xhci_vl805.hpp). */
+#ifdef MALUM_XHCI_VL805
+#include "xhci_vl805.hpp"
+#else
 inline constexpr uint64_t kRp1DmaHiMask = 0x1000000000ULL; /* RC_BAR4 64 GiB @ 0x10_0000_0000 */
 inline constexpr uint32_t kNumControllers = 2u;
+inline constexpr uint32_t kXhciMmioBytes = 0x10000u;
+#endif
 inline constexpr uint32_t kMaxSlotsPerHc = 16u;
 inline constexpr uint32_t kMaxPortResetTries = 5u; /* per connect, one per ~250 ms hot-plug scan */
 inline constexpr uint32_t kHubSilentLimit = 3u;    /* each unanswered request blocks the bus for 300 ms */
@@ -97,7 +104,9 @@ inline constexpr uint32_t kTrbPortStatusChgEvt = 34u;
 
 /* RP1 MSI-X -> MIP0 vectors for xHCI0 (RP1 line 31) and xHCI1 (RP1 line 36), indices 7 and 8 in /arm-io/rp1-msi. */
 inline constexpr uint32_t kXhciMsiVectorBase = 7u;
+#ifndef MALUM_XHCI_VL805
 inline constexpr uint32_t kXhciMsiLines[kNumControllers] = {rp1::msi::usb0, rp1::msi::usb1};
+#endif
 inline constexpr uint64_t kIrqWakeTimeoutUs = 100000ULL; /* 100 ms max idle sleep */
 inline constexpr uint64_t kIrqHotplugScanUs = 250000ULL; /* 250 ms root-port hot-plug scan */
 inline constexpr uint64_t kIrqHubScanUs = 500000ULL;     /* 500 ms hub port scan */
@@ -1778,7 +1787,9 @@ void xhci_interrupt(OSObject *, void *refCon, IOService *, int) noexcept {
     const uint32_t iman = ir_rd32(*hc, kIrIman);
     ir_wr32(*hc, kIrIman, kIrImanIp); /* RW1C IP, IE=0 until worker drains and re-arms */
     (void)ir_rd32(*hc, kIrIman);      /* flush posted writes before APBS acknowledge */
+#ifndef MALUM_XHCI_VL805
     if (hc->irq_level) rp1::msi::acknowledge(kXhciMsiLines[hc->idx]);
+#endif
     if ((sts & kOpUsbStsEint) == 0u && (iman & kIrImanIp) == 0u)
         __atomic_fetch_add(&hc->irq_empty, 1u, __ATOMIC_RELAXED);
     __atomic_fetch_add(&hc->irq_hits, 1u, __ATOMIC_RELEASE);
@@ -1822,6 +1833,10 @@ void stop_interrupts() noexcept {
  * 4. Prove delivery with a No-Op command, restoring IMOD on exit and logging stage+registers on failure. */
 bool start_controller_interrupt(XhciController &hc, uint64_t rp1_bar1, bool use_level,
                                 unsigned fdt_usb_mask) noexcept {
+#ifdef MALUM_XHCI_VL805
+    (void)hc, (void)rp1_bar1, (void)use_level, (void)fdt_usb_mask, (void)&xhci_interrupt;
+    return false; /* the VL805's MSI and INTx aren't wired up yet: polling */
+#else
     const uint32_t line = kXhciMsiLines[hc.idx];
     const uint32_t vector = kXhciMsiVectorBase + hc.idx;
     const char *mode_str = use_level ? "level" : "edge";
@@ -1954,6 +1969,7 @@ fail_cleanup:;
          "iman=0x%08x imod=0x%08x erdp=0x%08x)\n",
          hc.idx, fail_stage, mode_str, line, rp1::msi::intid(vector), d_cmd, d_sts, d_iman, d_imod, d_erdp);
     return false;
+#endif
 }
 
 bool start_interrupts(uint64_t rp1_bar1, bool use_level, unsigned fdt_usb_mask) noexcept {
@@ -2166,9 +2182,11 @@ void xhci_worker_thread(void *) {
                     empty_then += __atomic_load_n(&g_usb->hc[c].irq_empty, __ATOMIC_RELAXED);
                 }
                 __atomic_store_n(&g_usb->irq_on, true, __ATOMIC_RELEASE);
+#ifndef MALUM_XHCI_VL805
                 klog("[MALUM-USB] interrupt-driven (%s, RP1 lines %u/%u, INTIDs %u/%u)\n",
                      use_level ? "level" : "edge", kXhciMsiLines[0], kXhciMsiLines[1],
                      rp1::msi::intid(kXhciMsiVectorBase), rp1::msi::intid(kXhciMsiVectorBase + 1u));
+#endif
             } else {
                 klog("[MALUM-USB] no interrupt yet; polling (%u tries left)\n", tries);
             }
@@ -2191,7 +2209,7 @@ bool init_controller(XhciController &hc, uint8_t idx, uint64_t phys) noexcept {
     hc.idx = idx;
     hc.lock = kpi_IOLockAlloc();
     if (!hc.lock) return false;
-    if (!hc.mmio.map(phys, 0x10000u)) return false;
+    if (!hc.mmio.map(phys, kXhciMmioBytes)) return false;
 
     const uint32_t cap0 = hc.mmio.rd32(kCapLength);
     const uint32_t caplen = cap0 & 0xFFu;
@@ -2206,8 +2224,14 @@ bool init_controller(XhciController &hc, uint8_t idx, uint64_t phys) noexcept {
      * malum_usb_quirks=0 restores the earlier values exactly (pipe field 8, no quirk bits). */
     uint32_t quirks_arg = 1u;
     kpi_PE_parse_boot_argn("malum_usb_quirks", &quirks_arg, sizeof(quirks_arg));
+#ifdef MALUM_XHCI_VL805
+    const bool quirks = false;
+    const uint32_t snpsid = 0u; /* GSNPSID (0xC120) is past the VL805's 4 KiB BAR */
+    (void)quirks_arg;
+#else
     const bool quirks = quirks_arg != 0u;
     const uint32_t snpsid = hc.mmio.rd32(kDwc3Gsnpsid);
+#endif
     if ((snpsid >> 16) == 0x5533u || (snpsid >> 16) == 0x3331u) {
         uint32_t gctl = hc.mmio.rd32(kDwc3Gctl);
         gctl = (gctl & ~(3u << 12)) | (1u << 12); /* PRTCAPDIR = Host */
@@ -2358,6 +2382,13 @@ bool register_usb() noexcept {
     if (!g_usb) return false;
     mem_zero(g_usb, sizeof(UsbDriverState));
 
+#ifdef MALUM_XHCI_VL805
+    const uint64_t vl805 = malum_xhci_vl805_base();
+    if (vl805 == 0u || !init_controller(g_usb->hc[0], 0u, vl805)) {
+        klog("[MALUM-USB] No VL805 xHCI controller active -> skipping\n");
+        return false;
+    }
+#else
     const uint64_t rp1_bar1 = malum::eth::rp1_bar1_phys();
     g_usb->rp1_bar1_pa = rp1_bar1;
     const bool ok0 = init_controller(g_usb->hc[0], 0u, rp1_bar1 + 0x200000ULL);
@@ -2366,6 +2397,7 @@ bool register_usb() noexcept {
         klog("[MALUM-USB] No RP1 xHCI controllers active -> skipping\n");
         return false;
     }
+#endif
 
     kpi_IOCreateThread(xhci_worker_thread, nullptr);
     return true;

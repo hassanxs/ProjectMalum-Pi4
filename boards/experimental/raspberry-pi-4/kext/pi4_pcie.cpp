@@ -95,6 +95,8 @@ bool mbox_tag_u32(uint32_t tag, uint32_t value, uint32_t &answer) noexcept {
     return false;
 }
 
+uint64_t g_xhci_base = 0u;
+
 } // namespace
 
 uint64_t bring_up_usb3() noexcept {
@@ -203,7 +205,12 @@ uint64_t bring_up_usb3() noexcept {
         klog("[MALUM-PI4-PCIE] port %u PORTSC 0x%08x%s speed %u\n", p + 1u, sc, (sc & 1u) ? " connected" : "",
              (sc >> 10) & 0xfu);
     }
+    g_xhci_base = kPcieWinCpu;
     return kPcieWinCpu;
 }
 
 } // namespace malum::pi4
+
+extern "C" uint64_t malum_xhci_vl805_base() noexcept {
+    return malum::pi4::g_xhci_base;
+}

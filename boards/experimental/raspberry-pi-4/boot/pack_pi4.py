@@ -48,6 +48,26 @@ def trustcache(raw: bytes | None) -> bytes:
     return struct.pack("<II", 1, 8) + raw
 
 
+def merge_trustcaches(blobs: list[bytes]) -> bytes:
+    """Several of Apple's trust caches as one version-2 list, sorted by CDHash, with no launch constraints: what
+    boards/raspberry-pi-5/boot/malum_pack.py --trustcaches makes for macOS on a disk (the kernel loads one list of an
+    external trust cache completely, and the unsealed volume's programs would break their constraints)."""
+    by_hash: dict[bytes, bytes] = {}
+    first_uuid = b""
+    for blob in blobs:
+        raw = unwrap_im4p(blob) if blob[:1] == b"\x30" else blob
+        version, count = struct.unpack_from("<I", raw)[0], struct.unpack_from("<I", raw, 20)[0]
+        size = {1: 22, 2: 24}.get(version)
+        if size is None or len(raw) != 24 + count * size:
+            raise PackError(f"not a trust cache of version 1 or 2 ({len(raw)} bytes, version {version})")
+        first_uuid = first_uuid or raw[4:20]
+        for i in range(count):
+            entry = raw[24 + i * size:24 + (i + 1) * size]
+            by_hash.setdefault(entry[:20], entry[:22] + b"\x00\x00")
+    entries = [by_hash[k] for k in sorted(by_hash)]
+    return struct.pack("<I16sI", 2, first_uuid, len(entries)) + b"".join(entries)
+
+
 def data_runs(blob: bytes, chunk: int = ALIGN) -> list[tuple[int, int]]:
     """The parts of blob that aren't whole zero chunks, as (start, end). The stub zeroes the kernel's memory before it
     copies, so zeros needn't travel: Apple's RAM disk has 40 MB of them, and the firmware's partition is small."""
@@ -98,6 +118,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--device-tree", type=Path, default=DEVICE_TREE)
     ap.add_argument("--ramdisk", type=Path, help="Apple's RAM disk, for a shell. Without it the kernel waits for a disk")
     ap.add_argument("--trustcache", type=Path, help="the RAM disk's, as Apple gives it")
+    ap.add_argument("--trustcaches", default="",
+                    help="for macOS on a disk: Apple's trust caches of the OS and its cryptexes, comma-separated, merged")
     ap.add_argument("--extra-args", default="", help="more boot-args")
     ap.add_argument("--out", type=Path, default=WORK / "pi4_malum.img")
     ap.add_argument("--mem-size", type=lambda v: int(v, 0), default=data.MEM_SIZE,
@@ -107,9 +129,13 @@ def main(argv: list[str] | None = None) -> int:
     data.MEM_SIZE = args.mem_size
     if (args.ramdisk is None) != (args.trustcache is None):
         ap.error("--ramdisk and --trustcache belong together")
+    if args.trustcaches and args.trustcache:
+        ap.error("--trustcaches is for a start without the RAM disk")
+    trusted = args.trustcache.read_bytes() if args.trustcache else None
+    if args.trustcaches:
+        trusted = merge_trustcaches([Path(f.strip()).read_bytes() for f in args.trustcaches.split(",") if f.strip()])
     image = make_image(args.kernel.read_bytes(), args.device_tree.read_bytes(),
-                       args.ramdisk.read_bytes() if args.ramdisk else b"",
-                       args.trustcache.read_bytes() if args.trustcache else None, args.extra_args)
+                       args.ramdisk.read_bytes() if args.ramdisk else b"", trusted, args.extra_args)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     tmp = args.out.with_name(args.out.name + ".tmp")
     tmp.write_bytes(image)
