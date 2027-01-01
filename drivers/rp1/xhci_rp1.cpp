@@ -682,6 +682,22 @@ void arm_hid_intr_in(XhciController &hc, HidDeviceCtx &h) noexcept;
 void reset_halted_ep_locked(XhciController &hc, uint8_t slot_id, uint8_t dci, uint64_t ring_pa, uint32_t enq,
                             uint8_t pcs) noexcept;
 
+/* malum_hid_log=<n>: the first n HID reports as bytes, as the controller wrote them (the uncached alias) and as
+ * macOS reads them (the cached one), to tell a wrong report from a stale cache line. */
+uint32_t g_hid_log_left = 0u;
+
+void log_hid_report(const XhciController &hc, const HidDeviceCtx &h, const Trb &ev) noexcept {
+    const uint32_t residual = ev.status & 0xFFFFFFu;
+    const uint32_t len = residual < h.ep_mps ? h.ep_mps - residual : 0u;
+    const auto *dev = h.report_buf.nc_va;
+    const auto *cpu = static_cast<const volatile uint8_t *>(kpi_IOBufferMemoryDescriptor_getBytesNoCopy(h.report_buf.md));
+    if (!dev || !cpu) return;
+    klog("[MALUM-USB] HIDREP xHCI%u slot=%u ep=%u len=%u dev %02x %02x %02x %02x %02x %02x %02x %02x | cpu %02x %02x "
+         "%02x %02x %02x %02x %02x %02x\n",
+         hc.idx, h.slot_id, h.ep_dci, len, dev[0], dev[1], dev[2], dev[3], dev[4], dev[5], dev[6], dev[7], cpu[0], cpu[1],
+         cpu[2], cpu[3], cpu[4], cpu[5], cpu[6], cpu[7]);
+}
+
 void dispatch_hid_xfer_event_locked(XhciController &hc, const Trb &ev) noexcept {
     const uint8_t slot_id = static_cast<uint8_t>((ev.ctrl >> 24) & 0xFFu);
     const uint8_t ep_id = static_cast<uint8_t>((ev.ctrl >> 16) & 0x1Fu);
@@ -696,8 +712,20 @@ void dispatch_hid_xfer_event_locked(XhciController &hc, const Trb &ev) noexcept 
                     h.got_report = true;
                     klog("[MALUM-USB] xHCI%u slot=%u ep=%u: first HID report\n", hc.idx, slot_id, ep_id);
                 }
+                if (g_hid_log_left) {
+                    --g_hid_log_left;
+                    log_hid_report(hc, h, ev);
+                }
                 if (h.iohid_obj && h.report_md) {
                     __asm__ volatile("dsb ld" ::: "memory");
+#ifdef MALUM_XHCI_VL805
+                    /* macOS reads the report through the kernel's cached mapping of the page, and the BCM2711's PCIe
+                     * doesn't snoop the CPU's caches: without this the first report's line stays in the cache and
+                     * every later report reads as the first (a key that never comes up). The CPU never writes the
+                     * page after alloc_dma_page, so its lines are clean and nothing is written back. */
+                    if (void *cached = kpi_IOBufferMemoryDescriptor_getBytesNoCopy(h.report_buf.md))
+                        cpu_cache_clean_inv(cached, h.ep_mps);
+#endif
                     (void)kpi_IOHIDDevice_handleReport(h.iohid_obj, h.report_md, 0u, 0u);
                     mbox::notify_hid_input();
                 }
@@ -2398,6 +2426,7 @@ bool init_controller(XhciController &hc, uint8_t idx, uint64_t phys) noexcept {
 
 bool register_usb() noexcept {
     if (g_usb) return true;
+    (void)kpi_PE_parse_boot_argn("malum_hid_log", &g_hid_log_left, sizeof(g_hid_log_left));
     g_usb = static_cast<UsbDriverState *>(kpi_IOMallocData(sizeof(UsbDriverState)));
     if (!g_usb) return false;
     mem_zero(g_usb, sizeof(UsbDriverState));
