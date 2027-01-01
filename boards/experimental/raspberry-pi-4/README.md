@@ -33,7 +33,10 @@ Copy `pi4_el2.img` and `pi4_malum.img` to `/boot/firmware/malum/` and start once
 (`config/tryboot.txt`). The kext (`board.toml`, `kext/pi4_entry.cpp`) checks the GIC-400, then `kext/pi4_pcie.cpp` starts
 the BCM2711's PCIe link, gives the VL805 USB 3 controller its BAR0 at `0x6_0000_0000` (the stub maps that 1 GiB
 window as device memory in stage 2), has the VideoCore load the VL805's firmware and logs the xHCI's ports
-(`docs/pi4/results/m4/`). No USB driver on top of it yet. Its code starts at `0xfffffe0008d90000`, after the ARMv8.0 handlers' slots.
+(`docs/pi4/results/m4/`). On top of it run the Pi 5's xHCI and USB-storage drivers (`kext/pi4_usb.cpp`) and its
+root selection (`kext/pi4_boot_device.cpp`): with `root=PARTUUID=` in `malum/cmdline.txt`, macOS starts from a USB
+disk made by `./malum-install --out`. Pack that kernel without `--ramdisk` and with `--trustcaches` (the OS's six,
+from `build/macos27-rootfs/`). Its code starts at `0xfffffe0008d90000`, after the ARMv8.0 handlers' slots.
 
 ## The EL2 stub
 
