@@ -1,0 +1,13 @@
+# The parts of Malum that make the Raspberry Pi 4's kernel. docs/BOARDS.md explains the fields.
+name = "Raspberry Pi 4"
+owner = "hassanxs"
+boot = "pi-firmware"
+# Cortex-A72, ARMv8.0: core/kernel/inject_el1_shim.py --cpu cortex-a72 puts its handlers at 0xfffffe0008d88000..
+# 0xfffffe0008d90000, where the Pi 5's kext code starts, so this one starts after them.
+cpu = "cortex-a72"
+kext_text_at = "0xfffffe0008d90000"
+drivers = []
+
+sources = [
+    "pi4_entry.cpp",
+]

@@ -54,6 +54,8 @@ KEXT_RX_VA = 0xfffffe0008d88000
 # EL1_SHIM_MAX stays 0x8000 in Malum (shim + fast slots use ~31.6 KiB) and RX stays 0x6f000 to match
 # TRAP_KEXT_RX_MAX in malum-xlate; extend RW to the end of FairPlay dead __common (before 0xfffffe000ad242f0).
 KEXT_RX_MAX = 0x6f000
+KEXT_RX_END = KEXT_RX_VA + KEXT_RX_MAX
+KEXT_CPU = "cortex-a76"
 KEXT_RW_VA = 0xfffffe000ad1e000
 KEXT_RW_MAX = 0x62f0
 KEXT_RW2_VA = 0xfffffe000ae20340  # webdav's __DATA ends at ...338; the next cache line starts here
@@ -76,10 +78,32 @@ def empty_addon_slot() -> bytes:
 DEFAULT_BOARD = "raspberry-pi-5"
 
 
+def make_regions() -> tuple[tuple[str, int, int, str, str | None], ...]:
+    """name, address, size, kernelcache segment it must lie in, kext whose dead body it may cover (None: unowned)"""
+    return (
+        ("RO", KEXT_RO_VA, KEXT_RO_MAX, "__TEXT_EXEC", HOST_KEXT),
+        ("RX2", KEXT_RX2_VA, KEXT_RX2_MAX, "__TEXT_EXEC", HOST_KEXT),
+        ("add-on slot", ADDON_SLOT_VA, ADDON_SLOT_BYTES, "__TEXT_EXEC", HOST_KEXT),
+        ("EL1 shim", EL1_SHIM_VA, EL1_SHIM_MAX, "__TEXT_EXEC", HOST_KEXT),
+        ("RX", KEXT_RX_VA, KEXT_RX_MAX, "__TEXT_EXEC", HOST_KEXT),
+        ("RW", KEXT_RW_VA, KEXT_RW_MAX, "__DATA", HOST_KEXT),
+        ("RW2", KEXT_RW2_VA, KEXT_RW2_MAX, "__DATA", None),
+    )
+
+
 def use_board(board: board_file.Board) -> None:
-    """Build this board's files from now on."""
+    """Build this board's files from now on. A board may name its core (cpu) and start the kext's main code higher
+    (kext_text_at), for example above the ARMv8.0 slots of inject_el1_shim.py --cpu cortex-a72."""
     global BOARD, SOURCES, SPEED_OPT_SOURCES, COMPACT_OPT_SOURCES, FAR_TEXT_SOURCES, FAR_BSS_SOURCES
+    global KEXT_RX_VA, KEXT_RX_MAX, KEXT_CPU, REGIONS
     BOARD = board
+    KEXT_RX_VA = int(board.kext_text_at, 0) if board.kext_text_at else KEXT_RX_END - 0x6f000
+    if not KEXT_RX_END - 0x6f000 <= KEXT_RX_VA < KEXT_RX_END or KEXT_RX_VA % 0x1000:
+        raise board_file.BoardError(f"{board.folder.name}: kext_text_at {board.kext_text_at} is not a page in "
+                                    f"{KEXT_RX_END - 0x6f000:#x}..{KEXT_RX_END:#x}")
+    KEXT_RX_MAX = KEXT_RX_END - KEXT_RX_VA
+    KEXT_CPU = board.cpu or "cortex-a76"
+    REGIONS = make_regions()
     SOURCES = board.sources
     SPEED_OPT_SOURCES, COMPACT_OPT_SOURCES = frozenset(board.fast), frozenset(board.small)
     FAR_TEXT_SOURCES, FAR_BSS_SOURCES = board.far_text, board.far_bss
@@ -87,16 +111,6 @@ def use_board(board: board_file.Board) -> None:
 
 use_board(board_file.find(DEFAULT_BOARD))
 
-# name, address, size, kernelcache segment it must lie in, kext whose dead body it may cover (None: unowned)
-REGIONS: tuple[tuple[str, int, int, str, str | None], ...] = (
-    ("RO", KEXT_RO_VA, KEXT_RO_MAX, "__TEXT_EXEC", HOST_KEXT),
-    ("RX2", KEXT_RX2_VA, KEXT_RX2_MAX, "__TEXT_EXEC", HOST_KEXT),
-    ("add-on slot", ADDON_SLOT_VA, ADDON_SLOT_BYTES, "__TEXT_EXEC", HOST_KEXT),
-    ("EL1 shim", EL1_SHIM_VA, EL1_SHIM_MAX, "__TEXT_EXEC", HOST_KEXT),
-    ("RX", KEXT_RX_VA, KEXT_RX_MAX, "__TEXT_EXEC", HOST_KEXT),
-    ("RW", KEXT_RW_VA, KEXT_RW_MAX, "__DATA", HOST_KEXT),
-    ("RW2", KEXT_RW2_VA, KEXT_RW2_MAX, "__DATA", None),
-)
 
 
 def _load_commands(kc: bytes, header: int) -> list[tuple[int, int, int]]:
@@ -124,8 +138,9 @@ def _segments(kc: bytes, header: int) -> list[tuple[str, int, int]]:
     return segs
 
 
-def check_kernelcache_room(kc: bytes, regions: tuple[tuple[str, int, int, str, str | None], ...] = REGIONS) -> None:
+def check_kernelcache_room(kc: bytes, regions: tuple[tuple[str, int, int, str, str | None], ...] | None = None) -> None:
     """Fail if a region overlaps another one, leaves its kernelcache segment or covers a kext it may not use."""
+    regions = REGIONS if regions is None else regions
     ordered = sorted(regions, key=lambda r: r[1])
     for (name, va, size, _, _), (next_name, next_va, _, _, _) in zip(ordered, ordered[1:]):
         if va + size > next_va:
@@ -541,7 +556,7 @@ def main() -> None:
         "-nostdlib",
         "-ffunction-sections",
         "-fdata-sections",
-        "-mcpu=cortex-a76",
+        f"-mcpu={KEXT_CPU}",
         "-mgeneral-regs-only",
         # Keep x29 as a valid frame pointer for XNU stack unwinding.
         "-fno-omit-frame-pointer",
@@ -573,7 +588,8 @@ def main() -> None:
 
     # 3. Link into exact FairPlayIOKit RO (.rodata), RX (.text), and RW (.data + .bss) addresses
     ld_path = build / "pi5_kext.ld"
-    ld_path.write_text(generate_linker_script(build / "vma2_kpi_addrs.ld", brk_test_ro=args.brk_test_ro))
+    ld_path.write_text(generate_linker_script(build / "vma2_kpi_addrs.ld", brk_test_ro=args.brk_test_ro,
+                                              rx_va=KEXT_RX_VA))
 
     # 4. Get the RO, RX, and RW payloads and verify symbol & size invariants
     if own_linker:
@@ -598,7 +614,7 @@ def main() -> None:
         )
     vmm_hook_va = syms["malum_hv_vmm_present_hook"]
 
-    validate_region_sizes(len(ro_bytes), ro_span, len(rx_bytes), rx_span, rw_span,
+    validate_region_sizes(len(ro_bytes), ro_span, len(rx_bytes), rx_span, rw_span, rx_max=KEXT_RX_MAX,
                           rx2_span=rx2_span, rw2_span=rw2_span)
 
     ro_free = KEXT_RO_MAX - ro_span
@@ -621,6 +637,7 @@ def main() -> None:
     check_kernelcache_room(args.kc_ref.read_bytes())
     kc = bytearray(args.kc_in.read_bytes())
     inject_kext_regions(kc, ro_bytes, rx_bytes, rw_bytes, rw_span, brk_test_ro=args.brk_test_ro,
+                        rx_va=KEXT_RX_VA, rx_max=KEXT_RX_MAX,
                         rx2_bytes=rx2_bytes, rw2_span=rw2_span)
     slot_off = ADDON_SLOT_VA - VIRT_BASE
     kc[slot_off : slot_off + ADDON_SLOT_BYTES] = empty_addon_slot()

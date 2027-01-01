@@ -12,6 +12,27 @@ GIC-400 and watchdog come from the Pi 5's code.
 | Serial console | GPIO 14 (TX, pin 8) and 15 (RX, pin 10), ground on pin 6; 3.3 V, 115200 8N1. `dtoverlay=disable-bt` puts the PL011 there |
 | CPU | 4 × Cortex-A72 r0p3, ARMv8.0: no 16 KiB pages, no LSE, no LRCPC, no PAN, no crypto. The firmware starts the image at EL2 |
 
+## Building the kernel
+
+From the repository root, after `core/kernel/extract_ipsw.py` (add `--ramdisk` for Apple's RAM disk):
+
+```bash
+W=build/work/raspberry-pi-4
+python3 core/kernel/malum_xlate.py --cpu cortex-a72 --out $W/vma2_arm64_a72.img
+python3 core/kernel/inject_el1_shim.py --cpu cortex-a72 --kc-in $W/vma2_arm64_a72.img --kc-out $W/vma2_arm64_a72_e.img \
+    --work-dir $W/shim
+python3 core/kext/build_malum_kext.py --board raspberry-pi-4 --experimental \
+    --kc-ref build/downloads/macos27-27.2.1-26B131/kernelcache.release.vma2.macho \
+    --kc-in $W/vma2_arm64_a72_e.img --kc-out $W/vma2_arm64_a72_k.img --build-dir $W/kext
+python3 boards/experimental/raspberry-pi-4/boot/pack_pi4.py --kernel $W/vma2_arm64_a72_k.img \
+    --ramdisk build/work/ramdisk_gpt.raw --trustcache build/macos27-rootfs/141-12288-179.dmg.trustcache
+PI4_RUN_SECONDS=300 python3 boards/experimental/raspberry-pi-4/boot/build_pi4_el2.py
+```
+
+Copy `pi4_el2.img` and `pi4_malum.img` to `/boot/firmware/malum/` and start once with `sudo reboot '0 tryboot'`
+(`config/tryboot.txt`). The kext (`board.toml`, `kext/pi4_entry.cpp`) has no drivers yet: it says it is there and
+checks the GIC-400. Its code starts at `0xfffffe0008d90000`, after the ARMv8.0 handlers' slots.
+
 ## The EL2 stub
 
 `boot/pi4_el2.S` and `pi4_el2.c` are the start of what Apple's kernel will run under: exception vectors, the CPU's

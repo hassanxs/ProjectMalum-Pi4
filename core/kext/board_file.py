@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 BOARDS = ROOT / "boards"
 ENTRY = re.compile(r'^(\w+)[ \t]*=[ \t]*("[^"\n]*"|\[[^\]]*\])[ \t]*$', re.M)
-TEXTS = ("name", "owner", "boot")
+TEXTS = ("name", "owner", "boot", "cpu", "kext_text_at")
 LISTS = ("drivers", "sources", "fast", "small", "far_text", "far_bss")
 
 
@@ -27,6 +27,8 @@ class Board:
     name: str = ""
     owner: str = ""  # has the board and tests every release
     boot: str = ""
+    cpu: str = ""  # the core to compile for (clang's -mcpu); empty: the Pi 5's
+    kext_text_at: str = ""  # where the kext's main code starts, below the same end; empty: the Pi 5's place
     drivers: tuple[str, ...] = ()  # folders in drivers/
     sources: tuple[str, ...] = ()  # in link order
     fast: tuple[str, ...] = ()  # -O2
