@@ -242,9 +242,9 @@ def validate(args) -> None:
     clean_only = args.clean and not (args.out or args.disk)
     args.direct = not args.base_image and install_drive.host() != "darwin"
     if args.direct and args.command == "install" and not clean_only:
-        if args.metal_bundle:
-            raise usage("--metal-bundle needs a Mac, which can check its signature", "leave it out: the release's "
-                        "graphics driver is used")
+        if args.metal_bundle and not (args.metal_bundle.parent / "CDHASHES.txt").is_file():
+            raise usage("--metal-bundle needs a Mac, which can check its signature, or the CDHASHES.txt that the Mac "
+                        "which built and checked it wrote beside it", "leave it out: the release's graphics driver is used")
         if args.skip_verify or args.keep_image:
             raise usage("--skip-verify and --keep-image go with an image that is made first. Here macOS goes straight "
                         "to the drive, and what Apple published is always checked there")
@@ -355,7 +355,21 @@ def check_armstub(path: Path) -> None:
                            events.PREFLIGHT)
 
 
+def listed_cdhashes(bundle: Path) -> list:
+    """Without codesign (Linux): the arm64 and arm64e CDHashes that the Mac which built the bundle checked and wrote
+    beside it (malum-metal/cpu/build_cpu_plugin.py, CDHASHES.txt). The kernel's trust cache holds these."""
+    try:
+        found = (bundle.parent / "CDHASHES.txt").read_text().split()
+    except OSError as error:
+        raise InstallError(f"{bundle}: {error}", events.PREFLIGHT) from None
+    if len(found) != 2 or not all(re.fullmatch(r"[0-9a-f]{40}", h) for h in found):
+        raise InstallError(f"{bundle.parent / 'CDHASHES.txt'} should hold two CDHashes", events.PREFLIGHT)
+    return found
+
+
 def bundle_cdhashes(bundle: Path) -> list:
+    if not Path("/usr/bin/codesign").exists():
+        return listed_cdhashes(bundle)
     binary = bundle / "Contents/MacOS" / bundle.stem
     if subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--all-architectures", str(bundle)]).returncode:
         raise InstallError(f"{bundle} doesn't pass codesign --verify", events.PREFLIGHT)

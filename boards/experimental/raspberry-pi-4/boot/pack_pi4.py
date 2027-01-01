@@ -48,7 +48,7 @@ def trustcache(raw: bytes | None) -> bytes:
     return struct.pack("<II", 1, 8) + raw
 
 
-def merge_trustcaches(blobs: list[bytes]) -> bytes:
+def merge_trustcaches(blobs: list[bytes], extra: list[bytes] = ()) -> bytes:
     """Several of Apple's trust caches as one version-2 list, sorted by CDHash, with no launch constraints: what
     boards/raspberry-pi-5/boot/malum_pack.py --trustcaches makes for macOS on a disk (the kernel loads one list of an
     external trust cache completely, and the unsealed volume's programs would break their constraints)."""
@@ -64,6 +64,8 @@ def merge_trustcaches(blobs: list[bytes]) -> bytes:
         for i in range(count):
             entry = raw[24 + i * size:24 + (i + 1) * size]
             by_hash.setdefault(entry[:20], entry[:22] + b"\x00\x00")
+    for cdhash in extra:  # programs not from Apple: SHA-256 (hash type 2), no flags
+        by_hash[cdhash] = cdhash + bytes([2, 0, 0, 0])
     entries = [by_hash[k] for k in sorted(by_hash)]
     return struct.pack("<I16sI", 2, first_uuid, len(entries)) + b"".join(entries)
 
@@ -120,6 +122,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--trustcache", type=Path, help="the RAM disk's, as Apple gives it")
     ap.add_argument("--trustcaches", default="",
                     help="for macOS on a disk: Apple's trust caches of the OS and its cryptexes, comma-separated, merged")
+    ap.add_argument("--extra-cdhashes", default="",
+                    help="with --trustcaches: more CDHashes (40 hex digits), comma-separated or a file of them, e.g. "
+                         "the CPU Metal plug-in's CDHASHES.txt")
     ap.add_argument("--extra-args", default="", help="more boot-args")
     ap.add_argument("--out", type=Path, default=WORK / "pi4_malum.img")
     ap.add_argument("--mem-size", type=lambda v: int(v, 0), default=data.MEM_SIZE,
@@ -133,7 +138,14 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--trustcaches is for a start without the RAM disk")
     trusted = args.trustcache.read_bytes() if args.trustcache else None
     if args.trustcaches:
-        trusted = merge_trustcaches([Path(f.strip()).read_bytes() for f in args.trustcaches.split(",") if f.strip()])
+        listed = args.extra_cdhashes
+        if listed and Path(listed).is_file():
+            listed = Path(listed).read_text().replace("\n", ",")
+        extra = [bytes.fromhex(h.strip()) for h in listed.split(",") if h.strip()]
+        if any(len(h) != 20 for h in extra):
+            ap.error("--extra-cdhashes wants CDHashes of 40 hex digits")
+        trusted = merge_trustcaches([Path(f.strip()).read_bytes() for f in args.trustcaches.split(",") if f.strip()],
+                                    extra)
     image = make_image(args.kernel.read_bytes(), args.device_tree.read_bytes(),
                        args.ramdisk.read_bytes() if args.ramdisk else b"", trusted, args.extra_args)
     args.out.parent.mkdir(parents=True, exist_ok=True)
