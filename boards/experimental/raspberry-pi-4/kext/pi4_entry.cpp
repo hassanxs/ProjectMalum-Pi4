@@ -5,6 +5,8 @@
 
 #include "boot_device.hpp"
 #include "nvram_controller.hpp"
+#include "pi4_accel.hpp"
+#include "pi4_display.hpp"
 #include "pi4_fb.hpp"
 #include "pi4_pcie.hpp"
 #include "trap_census.hpp"
@@ -57,6 +59,7 @@ extern "C" int malum_pi5_before_find_bsd_root(char *name, unsigned int name_size
             malum::klog("[MALUM-PI4-FB] test pattern written; corner pixels read back 0x%08x 0x%08x\n", px[0],
                       px[(fb.height - 1u) * (fb.pitch / 4u) + fb.width - 1u]);
         }
+        if (malum::pi4::start_display()) (void)malum::pi4::register_cpu_accelerator();
     }
     const int status = kpi_IOFindBSDRoot(name, name_size, device, flags);
     uint64_t root_id = 0u;

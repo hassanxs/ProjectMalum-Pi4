@@ -108,9 +108,14 @@ struct Mapping {
         return surface != nullptr;
     }
     bool read(MfbUcState &st, uint32_t sid, Layer &layer, bool pointer) noexcept {
-        if ((!surface && !lookup(st, sid)) || kpi_IOSurface_getPixelFormat(surface) != 0x42475241 ||
-            kpi_IOSurface_getBytesPerElement(surface) != 4)
+        if (!surface && !lookup(st, sid)) return false;
+        if (kpi_IOSurface_getPixelFormat(surface) != 0x42475241 || kpi_IOSurface_getBytesPerElement(surface) != 4) {
+            static bool logged;
+            if (!__atomic_exchange_n(&logged, true, __ATOMIC_RELAXED))
+                klog("[RK3588-HDMI] surface %u: pixel format 0x%08x, %u bytes per element, not BGRA\n", sid,
+                     kpi_IOSurface_getPixelFormat(surface), kpi_IOSurface_getBytesPerElement(surface));
             return false;
+        }
         auto *memory = kpi_IOSurface_getMemoryDescriptor(surface);
         const auto row = kpi_IOSurface_getBytesPerRow(surface);
         if (!memory || row % 4 || row > 65536 || kpi_IOMemoryDescriptor_getLength(memory) > (256u << 20))

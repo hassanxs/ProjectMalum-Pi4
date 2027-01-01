@@ -141,6 +141,16 @@ def device_tree(stock: bytes, trustcache_bytes: int, ramdisk_bytes: int = 0, *, 
         _remove(dt, f"{io}/{name}")
     # The VL805's interrupt, for drivers/rp1/xhci_rp1.cpp with MALUM_XHCI_VL805: interrupt 0 of this node, level (1),
     # as the Pi 5's malum_pack.py describes its sources.
+    # The screen (kext/pi4_display.cpp registers the IOMobileFramebuffer on this node's nub). IOMobileFramebuffer.framework
+    # counts displays by display-subsystem nodes; without one WindowServer never opens the framebuffer.
+    disp0 = f"{io}/disp0"
+    dt.nodes[disp0] = {
+        "name": Property("name", b"disp0\x00"),
+        "device_type": Property("device_type", b"display-subsystem\x00"),
+        "compatible": Property("compatible", b"malum,pi4-display\x00"),
+    }
+    dt.children[disp0] = []
+    dt.children[io].append(disp0)
     vl805 = f"{io}/vl805-xhci"
     dt.nodes[vl805] = {
         "name": Property("name", b"vl805-xhci\x00"),

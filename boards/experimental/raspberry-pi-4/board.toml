@@ -7,13 +7,16 @@ boot = "pi-firmware"
 cpu = "cortex-a72"
 kext_text_at = "0xfffffe0008d90000"
 # Their folders for the headers; this board builds only the files it names below.
-drivers = ["bcm2712", "rp1"]
+drivers = ["bcm2712", "rp1", "v3d71"]
 
 sources = [
     "pi4_entry.cpp",
     "pi4_mailbox.cpp",
     "pi4_pcie.cpp",
     "pi4_fb.cpp",
+    "pi4_display.cpp",
+    "pi4_accel.cpp",
+    "pi4_iomfb.cpp",
     "pi4_boot_device.cpp",
     "pi4_usb.cpp",
     "usb_storage_rp1.cpp",
