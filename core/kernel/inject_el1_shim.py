@@ -1188,6 +1188,10 @@ PAC_ENABLE = (0xFFFFFE0009ECDAE4, 0x37F80100, 0x14000008)
 # The same check on the IRQ, FIQ and SError entries from user space, and its counterpart on the way out, which clears
 # the bits again for a thread whose keys are off (tbz w1, #0 -> b). On a core without PAC the bits read as 0, so
 # every one of these wrote SCTLR_EL1: 3.9 million EL2 traps in 200 process starts on the Pi 4, 92 % of its MSR traps.
+# corecrypto's AccelerateCrypto_SHA256_compress runs SHA-256 instructions each round; on ARMv8.0 it branches to
+# v8_0_sha256.c (its first word, BTI C, becomes b v8_sha256_compress).
+SHA256_COMPRESS_VA = 0xFFFFFE0009CCFF80
+SHA256_COMPRESS_HEAD = 0xD503245F
 PAC_SCTLR_SITES = (
     (0xFFFFFE0009ECDD24, 0x37F80100, 0x14000008),  # IRQ from EL0:    tbnz w0, #31 -> b
     (0xFFFFFE0009ECDF68, 0x37F80100, 0x14000008),  # FIQ from EL0
@@ -1205,7 +1209,7 @@ def compile_v8_0_el1(work: Path) -> tuple[bytes, dict[str, int]]:
 def compile_v8_0_simd(work: Path) -> tuple[bytes, dict[str, int]]:
     """v8_0_simd.c for the shim, linked into its slot and scanned for ARMv8.0."""
     return _v8_0_slot(work, "v8_0_simd", V8_0_SIMD_VA, V8_0_SIMD_SLOT,
-                      ("v8_0_simd.c", "v8_0_el0_atomics.c", "v8_0_lse_fast.S"),
+                      ("v8_0_simd.c", "v8_0_el0_atomics.c", "v8_0_lse_fast.S", "v8_0_sha256.c"),
                       {n: FLAGM_DEFSYMS[n] for n in ("flagm_ptov_table", "flagm_real_phys_size", "flagm_gphys_base",
                                                      "flagm_gvirt_base")},
                       "SIMD and user-space atomics")
@@ -1403,6 +1407,11 @@ def main(argv: list[str] | None = None) -> None:
     if v8_slots is not None:
         (v8_code, v8_syms), (simd_code, _) = v8_slots
         install_v8_0_simd(kc, simd_code)
+        got = rd32(kc, SHA256_COMPRESS_VA)
+        target = branch_target(SHA256_COMPRESS_VA, got)
+        if got != SHA256_COMPRESS_HEAD and not (args.reinject and target == v8_slots[1][1]["v8_sha256_compress"]):
+            raise RuntimeError(f"unexpected AccelerateCrypto_SHA256_compress @ {SHA256_COMPRESS_VA:#x}: {got:#010x}")
+        wr32(kc, SHA256_COMPRESS_VA, enc_b(SHA256_COMPRESS_VA, v8_slots[1][1]["v8_sha256_compress"]))
         print(f"[EL1-SHIM] ARMv8.0 FP16, DotProd and RDM for user space: {len(simd_code)} B @ {V8_0_SIMD_VA:#x}")
         v8_new = ensure_v8_0_el1(kc, v8_code, v8_syms, allow_already_patched=args.reinject)
         print(f"[EL1-SHIM] ARMv8.0 LSE and crypto at EL1: {len(v8_code)} B @ {V8_0_EL1_VA:#x}, EL1 sync vectors "

@@ -334,7 +334,7 @@ static void census_exit(void) {
 }
 
 /* Sampled kernel sites of emulated instructions (HVC 0x77770024 from v8_0_lse_el1.c). */
-#define SITE_SLOTS 256u
+#define SITE_SLOTS 1024u
 static struct {
     uint64_t pc, n;
 } g_sites[SITE_SLOTS];
@@ -342,7 +342,7 @@ static uint64_t g_sites_dropped;
 static unsigned g_sites_lock;
 
 static void sites_print(void) {
-    uart_puts("[PI4-CENSUS] emulated kernel sites (pc:samples), top 24 of ");
+    uart_puts("[PI4-CENSUS] emulated kernel sites (pc:samples), top 64 of ");
     uint32_t used = 0;
     while (used < SITE_SLOTS && g_sites[used].n) ++used;
     uart_hex(used);
@@ -351,7 +351,7 @@ static void sites_print(void) {
     uart_puts(":");
     uint64_t shown[SITE_SLOTS / 64u];
     for (uint32_t i = 0; i < SITE_SLOTS / 64u; ++i) shown[i] = 0;
-    for (uint32_t k = 0; k < 24u; ++k) {
+    for (uint32_t k = 0; k < 64u; ++k) {
         uint32_t best = SITE_SLOTS;
         for (uint32_t i = 0; i < used; ++i)
             if (!(shown[i / 64u] >> (i % 64u) & 1u) && (best == SITE_SLOTS || g_sites[i].n > g_sites[best].n)) best = i;
@@ -1182,6 +1182,19 @@ void el2_main(uint64_t dtb) {
         uart_puts("[PI4-EL2] counter ticks in 0.5 s of the system timer: ");
         uart_hex(ticks);
         uart_puts(" (24 MHz would be 0xb71b00)\n");
+    }
+    { /* the CPU clock: PMU cycles in 0.1 s of the system timer (counter 31, PMCCNTR, enabled for EL2 only here) */
+        __asm__ volatile("msr pmccfiltr_el0, %0\nmsr pmcr_el0, %1\nmsr pmcntenset_el0, %2\nisb"
+                         ::"r"(1ULL << 27), "r"(1ULL | (1ULL << 6)), "r"(1ULL << 31));
+        uint64_t c0, c1;
+        const uint32_t t0 = rd32(0xFE003004UL);
+        __asm__ volatile("mrs %0, pmccntr_el0" : "=r"(c0));
+        while (rd32(0xFE003004UL) - t0 < 100000u) {}
+        __asm__ volatile("mrs %0, pmccntr_el0" : "=r"(c1));
+        __asm__ volatile("msr pmcntenclr_el0, %0\nmsr pmcr_el0, xzr\nisb" ::"r"(1ULL << 31));
+        uart_puts("[PI4-EL2] CPU clock: ");
+        uart_hex((c1 - c0) / 100000u);
+        uart_puts(" MHz\n");
     }
 
     shadow_mmu_init();
