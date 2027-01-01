@@ -30,8 +30,10 @@ PI4_RUN_SECONDS=300 python3 boards/experimental/raspberry-pi-4/boot/build_pi4_el
 ```
 
 Copy `pi4_el2.img` and `pi4_malum.img` to `/boot/firmware/malum/` and start once with `sudo reboot '0 tryboot'`
-(`config/tryboot.txt`). The kext (`board.toml`, `kext/pi4_entry.cpp`) has no drivers yet: it says it is there and
-checks the GIC-400. Its code starts at `0xfffffe0008d90000`, after the ARMv8.0 handlers' slots.
+(`config/tryboot.txt`). The kext (`board.toml`, `kext/pi4_entry.cpp`) checks the GIC-400, then `kext/pi4_pcie.cpp` starts
+the BCM2711's PCIe link, gives the VL805 USB 3 controller its BAR0 at `0x6_0000_0000` (the stub maps that 1 GiB
+window as device memory in stage 2), has the VideoCore load the VL805's firmware and logs the xHCI's ports
+(`docs/pi4/results/m4/`). No USB driver on top of it yet. Its code starts at `0xfffffe0008d90000`, after the ARMv8.0 handlers' slots.
 
 ## The EL2 stub
 

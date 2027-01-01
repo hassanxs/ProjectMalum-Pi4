@@ -658,6 +658,8 @@ void shadow_mmu_init(void) {
         }
     }
     for (uint32_t g = 4u; g < (uint32_t)(PI4_DRAM_END >> 30); ++g) el2_l1[g] = ((uint64_t)g << 30) | S1_NORMAL | 1ULL;
+    for (uint32_t g = 0; g < PI4_PCIE_WIN_GIB; ++g)
+        el2_l1[(PI4_PCIE_WIN_PA >> 30) + g] = (PI4_PCIE_WIN_PA + ((uint64_t)g << 30)) | S1_DEVICE | 1ULL;
 
     /* 3. Stage 2, 1:1. Below PI4_GUEST_PT_END 4 KiB pages (EL2 write-protects guest page tables page by page):
      * the stub and its arena hidden, the shadow pool read-only, the rest of RAM read/write. The peripherals in
@@ -714,6 +716,9 @@ void shadow_mmu_init(void) {
     }
     for (uint32_t g = 4u; g < (uint32_t)(PI4_DRAM_END >> 30); ++g)
         s2_l1[g] = ((uint64_t)g << 30) | S2_NORMAL | S2AP(3) | 1ULL;
+    /* The PCIe outbound window as device memory, read/write, 1:1. */
+    for (uint32_t g = 0; g < PI4_PCIE_WIN_GIB; ++g)
+        s2_l1[(PI4_PCIE_WIN_PA >> 30) + g] = (PI4_PCIE_WIN_PA + ((uint64_t)g << 30)) | S2_DEVICE | S2AP(3) | 1ULL;
 
     __asm__ volatile("dsb sy" ::: "memory");
     shadow_mmu_init_cpu();

@@ -10,4 +10,6 @@ drivers = []
 
 sources = [
     "pi4_entry.cpp",
+    "pi4_pcie.cpp",
+    "kext_runtime.cpp",
 ]

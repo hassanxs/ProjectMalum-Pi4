@@ -34,6 +34,10 @@
 #define PI4_GICC_PA         0xFF842000ULL /* GIC-400 CPU interface, first page: no access in stage 2, EL2 does it */
 #define PI4_LOW_RAM_END     0x3B400000ULL
 #define PI4_DRAM_END        0x200000000ULL /* 8 GiB */
+/* BCM2711 PCIe outbound window (the VL805 USB 3 controller's BAR): CPU 0x6_0000_0000, 1 GiB, PCI bus address
+ * 0xC0000000 (Linux bcm2711.dtsi ranges). Its root-complex registers at 0xFD500000 are in the peripheral blocks. */
+#define PI4_PCIE_WIN_PA     0x600000000ULL
+#define PI4_PCIE_WIN_GIB    1u
 
 typedef struct {
     uint64_t x[31];

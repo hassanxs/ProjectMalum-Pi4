@@ -1,0 +1,15 @@
+# Raspberry Pi 4 (8 GB), 2027-01-01: Apple's kernel with the Pi 4 kext; PCIe and the VL805 brought up before root discovery.
+# Excerpt of the serial log (the RAM-disk boot continued to the root shell). A 120 GB SATA SSD in a USB 3 enclosure is on a blue port.
+[MALUM-PI4] kext loaded; GIC-400 distributor answers (IIDR 0x0200143B)
+[MALUM-PI4-PCIE] found RGR1_SW_INIT_1=0x00000003
+[MALUM-PI4-PCIE] bridge out of reset: id=0x271114e4 status=0x00000080 misc=0x00000000
+[MALUM-PI4-PCIE] link up after 100 ms: Gen2 x1
+[MALUM-PI4-PCIE] VL805 (class 0x0c0330 rev 1) BAR0 mask 0xfffff004 -> 0xc0000004 at CPU 0x600000000
+[MALUM-PI4-PCIE] VideoCore NOTIFY_XHCI_RESET: done (0x00000000)
+[MALUM-PI4-PCIE] xHCI 1.00 caplen 32 slots 32 ports 5 HCCPARAMS1 0x002841eb USBSTS 0x00000001
+[MALUM-PI4-PCIE] port 1 PORTSC 0x40200e03 connected speed 3
+[MALUM-PI4-PCIE] port 2 PORTSC 0x000002a0 speed 0
+[MALUM-PI4-PCIE] port 3 PORTSC 0x00021203 connected speed 4
+[MALUM-PI4-PCIE] port 4 PORTSC 0x000002a0 speed 0
+[MALUM-PI4-PCIE] port 5 PORTSC 0x000002a0 speed 0
+localhost:/ root#

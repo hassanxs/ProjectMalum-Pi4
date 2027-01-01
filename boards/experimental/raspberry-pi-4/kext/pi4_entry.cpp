@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-/* Where Malum's drivers will start on the Raspberry Pi 4 (BCM2711). None yet: this is the kext's skeleton, so that the
- * kernel shows it is there. build_malum_kext.py puts a call to the first function in the place of bsd_init()'s call to
- * IOFindBSDRoot(), and wants the other three names as well. As drivers/experimental/rk3588/rk3588_entry.cpp does. */
+/* Where Malum's drivers start on the Raspberry Pi 4 (BCM2711). So far: PCIe and the VL805 USB 3 controller
+ * (pi4_pcie.cpp), brought up before the kernel looks for its root disk. build_malum_kext.py puts a call to the first
+ * function in the place of bsd_init()'s call to IOFindBSDRoot(), and wants the other three names as well. As drivers/experimental/rk3588/rk3588_entry.cpp does. */
 
+#include "pi4_pcie.hpp"
 #include "trap_census.hpp"
 #include "vma2_kpi.hpp"
 
@@ -26,10 +27,11 @@ extern "C" int malum_pi5_before_find_bsd_root(char *name, unsigned int name_size
     if (gicd == 0u) {
         kpi_IOLog("[MALUM-PI4] kext loaded; cannot map the GIC-400\n");
     } else if (*reinterpret_cast<const volatile uint32_t *>(gicd + kGicdIidr) == 0x0200143Bu) {
-        kpi_IOLog("[MALUM-PI4] kext loaded; GIC-400 distributor answers (IIDR 0x0200143B). No drivers yet\n");
+        kpi_IOLog("[MALUM-PI4] kext loaded; GIC-400 distributor answers (IIDR 0x0200143B)\n");
     } else {
         kpi_IOLog("[MALUM-PI4] kext loaded; the interrupt controller isn't the expected GIC-400\n");
     }
+    (void)malum::pi4::bring_up_usb3();
     return kpi_IOFindBSDRoot(name, name_size, device, flags);
 }
 
