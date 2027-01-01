@@ -4,6 +4,8 @@
  * malum/cmdline.txt (cmdline= in config/tryboot.txt). The Pi 5's other questions to that tree (RP1 USB interrupts,
  * PCIe1, the Ethernet MAC) find nothing on a Pi 4 and answer "not given". */
 
+/* The firmware starts from the SD card (tryboot), macOS is on a USB disk. */
+#define MALUM_BOOTDEV_SD_FIRMWARE_ONLY 1
 #include "../../../raspberry-pi-5/kext/boot_device.cpp"
 #include "netdisk.hpp"
 

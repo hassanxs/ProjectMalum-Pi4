@@ -217,7 +217,7 @@ struct XhciController {
     DmaPage evt_ring;
     DmaPage erst;
     DmaPage scratch_arr;
-    DmaPage scratch_bufs[8];
+    DmaPage scratch_bufs[32]; /* the RP1's DWC3 asks for up to 8, the Pi 4's VL805 for 31 */
     DmaPage in_ctx;
     DmaPage ctrl_buf;
     DmaPage dev_ctx[kMaxSlotsPerHc + 1u];
@@ -2291,7 +2291,11 @@ bool init_controller(XhciController &hc, uint8_t idx, uint64_t phys) noexcept {
     }
 
     /* Allocate xHCI scratchpad buffers if controller requires them */
-    if (max_sp > 0u && max_sp <= 8u) {
+    if (max_sp > sizeof(hc.scratch_bufs) / sizeof(hc.scratch_bufs[0])) {
+        klog("[MALUM-USB] xHCI%u wants %u scratchpad pages, more than the driver keeps\n", idx, max_sp);
+        return false;
+    }
+    if (max_sp > 0u) {
         if (!alloc_dma_page(hc.scratch_arr)) return false;
         auto *sp_arr = reinterpret_cast<volatile uint64_t *>(hc.scratch_arr.nc_va);
         for (uint32_t i = 0; i < max_sp; ++i) {
@@ -2335,8 +2339,11 @@ bool init_controller(XhciController &hc, uint8_t idx, uint64_t phys) noexcept {
 
     /* Start xHCI host controller & power on all root-hub ports */
     op_wr32(hc, kOpUsbCmd, 1u /* RS */ | (1u << 2) /* INTE */);
-    for (uint32_t i = 0; i < 100u && (op_rd32(hc, kOpUsbSts) & 1u) != 0u; ++i)
+    for (uint32_t i = 0; i < 1000u && (op_rd32(hc, kOpUsbSts) & 1u) != 0u; ++i)
         udelay(100u);
+    if ((op_rd32(hc, kOpUsbSts) & 1u) != 0u)
+        klog("[MALUM-USB] xHCI%u still halted after Run (USBSTS=0x%08x USBCMD=0x%08x)\n", idx, op_rd32(hc, kOpUsbSts),
+             op_rd32(hc, kOpUsbCmd));
 
     uint32_t conn_mask = 0u;
     for (uint32_t p = 0; p < hc.max_ports && p < 16u; ++p) {

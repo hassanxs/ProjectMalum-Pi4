@@ -635,6 +635,14 @@ void init() noexcept {
         klog("[MALUM-BOOT] firmware device tree has no /chosen/bootloader boot-mode\n");
     }
     if (netdisk::is_root()) g.transport = Transport::Net;
+#ifdef MALUM_BOOTDEV_SD_FIRMWARE_ONLY
+    /* A board whose firmware always starts from the SD card, whatever disk macOS is on (the Raspberry Pi 4:
+     * pi4_boot_device.cpp): where the firmware booted from says nothing about the startup disk. */
+    if (g.transport == Transport::Sd) {
+        g.transport = Transport::Unknown;
+        klog("[MALUM-BOOT] the firmware always starts from the SD card here: any transport may hold root\n");
+    }
+#endif
     if (g.have_usb) {
         klog("[MALUM-BOOT] firmware USB boot device: usb-version %u, root-hub-port %u, route 0x%x, "
              "lun %u\n",
