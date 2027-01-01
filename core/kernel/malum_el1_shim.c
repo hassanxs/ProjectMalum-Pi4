@@ -779,6 +779,37 @@ static void bind_translated_thread(void) {
     __asm__ volatile("msr daif, %0" ::"r"(daif) : "memory");
 }
 
+#ifdef MALUM_V8_0_EL0
+/* An ARMv8.1 atomic of the kernel that the EL1 emulator (v8_0_lse_el1.c) declined because its page isn't mapped or
+ * writable yet (pageable kernel memory): raise the data abort the real instruction would have raised, so XNU's kernel
+ * abort path pages it in (vm_fault on the kernel map). The instruction then traps again and is emulated. Anything
+ * else from EL1 stays unhandled, as before. */
+static int el1_atomic_fault(arm_saved_state64_t *ss) {
+    const uint64_t pc = ss->pc;
+    if (pc & 3ULL) return SHIM_UNHANDLED;
+    const uint32_t w = *(const volatile uint32_t *)pc;
+    uint32_t n;
+    if ((w & 0xbfa07c00u) == 0x08207c00u)
+        n = ((w >> 30) & 1u) ? 16u : 8u; /* CASP */
+    else if ((w & 0x3fa07c00u) == 0x08a07c00u || (w & 0x3f20fc00u) == 0x38208000u || (w & 0x3f208c00u) == 0x38200000u)
+        n = 1u << ((w >> 30) & 3u); /* CAS, SWP, LD<op> */
+    else
+        return SHIM_UNHANDLED;
+    const uint64_t va = get_reg_sp(ss, (w >> 5) & 31u);
+    uint64_t par = 1;
+    uint64_t at = va;
+    __asm__ volatile("at s1e1w, %1\nisb\nmrs %0, par_el1" : "=r"(par) : "r"(at) : "memory");
+    if (!(par & 1ULL) && ((va + n - 1u) ^ va) >> 12) {
+        at = va + n - 1u;
+        __asm__ volatile("at s1e1w, %1\nisb\nmrs %0, par_el1" : "=r"(par) : "r"(at) : "memory");
+    }
+    if (!(par & 1ULL)) return SHIM_UNHANDLED;
+    ss->far = at;
+    ss->esr = (0x25u << 26) | (1u << 25) | (1u << 6) | (uint32_t)((par >> 1) & 0x3fu); /* DABT_EL1, IL, WnR, DFSC */
+    return SHIM_DATA_ABORT;
+}
+#endif
+
 /*
  * Entry point placed at 0xfffffe000a864100 in __TEXT_EXEC trailing space.
  * Returns 0 if handled (sleh_synchronous returns immediately to EL0),
@@ -788,6 +819,9 @@ __attribute__((section(".text.entry"))) int malum_arm64e_el1_shim(arm_saved_stat
     (void)esr;
     /* Only handle 64-bit EL0 (flavor == 0x15 / ARM_SAVED_STATE64 and CPSR.M[3:0] == 0) */
     if (ss->flavor != 0x15u) return 1;
+#ifdef MALUM_V8_0_EL0
+    if ((ss->cpsr & 0xcu) == 0x4u) return el1_atomic_fault(ss); /* from EL1 */
+#endif
     if ((ss->cpsr & 0xfu) != 0u) return 1;
 
     uint64_t pc = ss->pc;

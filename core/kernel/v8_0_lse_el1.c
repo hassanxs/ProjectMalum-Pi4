@@ -102,6 +102,26 @@ static inline void sample_site(uint64_t pc) {
     __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1) : "x2", "x3", "memory");
 }
 
+/* True if EL1 can write all n bytes at va now. Kernel memory can be pageable (a buffer mapped into the kernel map,
+ * for example EndpointSecurity's): there the real atomic would fault and XNU would page it in, but a fault in here, in
+ * the exception handler with interrupts masked, is a nested panic. So such an atomic is declined; it goes on to
+ * sleh_synchronous, where malum_el1_shim.c turns it into that data abort, and traps again once the page is in. */
+static int el1_writable(uint64_t va, uint32_t n) {
+#ifdef MALUM_V8_0_NO_ALIVE /* tests/test_v8_0_lse.py: a Linux process, where AT is undefined and its memory is there */
+    (void)va, (void)n;
+    return 1;
+#endif
+    uint64_t par = 1;
+    __asm__ volatile("at s1e1w, %1\nisb\nmrs %0, par_el1" : "=r"(par) : "r"(va) : "memory");
+    if (par & 1ULL) return 0;
+    const uint64_t last = va + n - 1u;
+    if ((last ^ va) >> 12) {
+        __asm__ volatile("at s1e1w, %1\nisb\nmrs %0, par_el1" : "=r"(par) : "r"(last) : "memory");
+        if (par & 1ULL) return 0;
+    }
+    return 1;
+}
+
 int malum_el1_lse_emulate(LseFrame *f) {
     say_alive();
     sample_site(f->elr);
@@ -116,6 +136,7 @@ int malum_el1_lse_emulate(LseFrame *f) {
     if ((w & 0xbfa07c00u) == 0x08207c00u) {
         if ((rs & 1u) || (rt & 1u)) return 0;
         uint32_t reg_bytes = sz ? 8u : 4u;
+        if (!el1_writable(addr, reg_bytes * 2u)) return 0;
         uint64_t c0 = lse_read_reg(f, rs), c1 = lse_read_reg(f, rs + 1u);
         uint64_t n0 = lse_read_reg(f, rt), n1 = lse_read_reg(f, rt + 1u);
         uint64_t old0 = 0, old1 = 0;
@@ -131,6 +152,7 @@ int malum_el1_lse_emulate(LseFrame *f) {
     }
 
     if ((w & 0x3fa07c00u) == 0x08a07c00u) {
+        if (!el1_writable(addr, bytes)) return 0;
         uint64_t cmp_v = lse_read_reg(f, rs);
         uint64_t new_v = lse_read_reg(f, rt);
         uint64_t old_v = 0;
@@ -146,6 +168,7 @@ int malum_el1_lse_emulate(LseFrame *f) {
 
     if ((w & 0x3f20fc00u) == 0x38208000u || (w & 0x3f208c00u) == 0x38200000u) {
         uint32_t opc = ((w & 0x3f20fc00u) == 0x38208000u) ? 8u : ((w >> 12) & 7u);
+        if (!el1_writable(addr, bytes)) return 0;
         uint64_t op_v = lse_read_reg(f, rs);
         uint64_t old_v = 0;
         if ((addr & (uint64_t)(bytes - 1u)) != 0ULL ||
