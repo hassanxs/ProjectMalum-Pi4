@@ -1242,6 +1242,7 @@ bool xhci_bulk_xfer(const usb_stor::BulkDeviceConfig &port, bool dir_in, void *b
     return true;
 }
 
+#ifdef MALUM_XHCI_VL805 /* queued Bulk-Only commands (malum_bot_queue=1): only the VL805 build uses them */
 /* One bulk TD of len bytes at dma on the endpoint's ring, not rung: TRBs never cross 64 KiB (xHCI 1.1 section
  * 4.11.2.1), ISP on each, IOC on the last. Its TRBs' addresses and lengths go to td for matching events. */
 struct QueuedTd {
@@ -1424,6 +1425,7 @@ Queued bot_queued(const usb_stor::BulkDeviceConfig &port, usb_stor::bot::Exchang
         x.status[i] = page[64u + i];
     return Queued::ok;
 }
+#endif
 
 bool xhci_recover_bulk_stall(const usb_stor::BulkDeviceConfig &port, bool dir_in) noexcept {
     if (!g_usb || port.hc_idx >= kNumControllers) return false;
