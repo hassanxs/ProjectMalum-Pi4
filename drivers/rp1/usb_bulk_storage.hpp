@@ -84,8 +84,70 @@ struct Result {
     bool ok() const noexcept { return failure == Failure::none; }
 };
 
+// One BOT command for BulkDeviceConfig::bot_xfer: the host queues the wrapper, the data and the
+// status at once and waits once, instead of three transfers each with its own wait.
+struct Exchange {
+    const uint8_t *wrapper; // the 31-byte Command Block Wrapper
+    bool input;
+    void *data;
+    uint32_t size;
+    uint32_t transferred; // out: bytes of the data phase
+    uint8_t status[13];   // out: the Command Status Wrapper
+    uint32_t status_size; // out
+};
+
 class Transport {
     const BulkDeviceConfig &port;
+
+    static void wrap(uint8_t (&wrapper)[31], const Command &cmd, uint32_t tag, uint32_t size, bool input) noexcept {
+        for (auto &byte : wrapper)
+            byte = 0;
+        wrapper[0] = 'U';
+        wrapper[1] = 'S';
+        wrapper[2] = 'B';
+        wrapper[3] = 'C';
+        store32(wrapper + 4, tag);
+        store32(wrapper + 8, size);
+        wrapper[12] = input ? 0x80 : 0;
+        wrapper[14] = cmd.length; // LUN 0, reserved bits and padding stay zero
+        for (unsigned i = 0; i < cmd.length; ++i)
+            wrapper[15 + i] = cmd.bytes[i];
+    }
+
+    static Failure parse_status(Result &r, const uint8_t (&bytes)[13]) noexcept {
+        r.signature = little32(bytes);
+        r.tag = little32(bytes + 4);
+        r.residue = little32(bytes + 8);
+        r.status = bytes[12];
+        if (r.status_size != sizeof(bytes) || r.signature != 0x53425355u || r.tag != r.expected_tag)
+            return Failure::invalid_status;
+        return Failure::none;
+    }
+
+    // The same outcome as execute()'s three phases, from one queued exchange.
+    Result exchange(uint32_t tag, const Command &cmd, bool input, void *buffer, uint32_t size) const noexcept {
+        Result r{};
+        r.expected_tag = tag;
+        uint8_t wrapper[31];
+        wrap(wrapper, cmd, tag, size, input);
+        Exchange x{wrapper, input, buffer, size, 0, {}, 0};
+        if (!port.bot_xfer(port, x)) {
+            r.transferred = x.transferred;
+            r.failure = Failure::data;
+            return r;
+        }
+        r.transferred = x.transferred;
+        if (r.transferred != size) r.failure = Failure::short_data;
+        r.status_size = x.status_size;
+        const auto status_error = parse_status(r, x.status);
+        if (status_error != Failure::none)
+            r.failure = status_error;
+        else if (r.ok() && r.status)
+            r.failure = Failure::device;
+        else if (r.ok() && r.residue)
+            r.failure = Failure::residue;
+        return r;
+    }
 
     bool transfer(bool input, void *bytes, uint32_t size, uint32_t &actual) const noexcept {
         actual = 0;
@@ -98,13 +160,8 @@ class Transport {
 
     bool send(const Command &cmd, uint32_t tag, uint32_t size, bool input) const noexcept {
         if (!port.bulk_xfer || !cmd.length || cmd.length > sizeof(cmd.bytes)) return false;
-        uint8_t wrapper[31] = {'U', 'S', 'B', 'C'};
-        store32(wrapper + 4, tag);
-        store32(wrapper + 8, size);
-        wrapper[12] = input ? 0x80 : 0;
-        wrapper[14] = cmd.length; // LUN 0, reserved bits and padding stay zero
-        for (unsigned i = 0; i < cmd.length; ++i)
-            wrapper[15 + i] = cmd.bytes[i];
+        uint8_t wrapper[31];
+        wrap(wrapper, cmd, tag, size, input);
         uint32_t actual = 0;
         if (transfer(false, wrapper, sizeof(wrapper), actual)) return true;
         clear_halt(false);
@@ -117,19 +174,17 @@ class Transport {
             clear_halt(true);
             if (!transfer(true, bytes, sizeof(bytes), r.status_size)) return Failure::status;
         }
-        r.signature = little32(bytes);
-        r.tag = little32(bytes + 4);
-        r.residue = little32(bytes + 8);
-        r.status = bytes[12];
-        if (r.status_size != sizeof(bytes) || r.signature != 0x53425355u || r.tag != r.expected_tag)
-            return Failure::invalid_status;
-        return Failure::none;
+        return parse_status(r, bytes);
     }
 
   public:
     explicit Transport(const BulkDeviceConfig &config) noexcept : port(config) {}
 
     Result execute(uint32_t tag, const Command &cmd, bool input, void *buffer, uint32_t size) const noexcept {
+        // Inquiry and request sense may return less than the allocation length: those keep the phases.
+        const bool fixed = cmd.bytes[0] != inquiry.bytes[0] && cmd.bytes[0] != sense.bytes[0];
+        if (port.bot_xfer && size && buffer && fixed && cmd.length && cmd.length <= sizeof(cmd.bytes))
+            return exchange(tag, cmd, input, buffer, size);
         Result r{};
         r.expected_tag = tag;
         if ((size && !buffer) || !send(cmd, tag, size, input)) {

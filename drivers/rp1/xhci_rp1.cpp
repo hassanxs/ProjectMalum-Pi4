@@ -268,6 +268,9 @@ struct BulkTransportCtx {
     DmaPage in_ring;
     DmaPage out_ring;
     DmaBuffer xfer_buf;
+    DmaPage bot_page; /* xhci_bot_xfer: the command wrapper at 0, the status wrapper at 64 (uncached) */
+    bool no_queue;    /* xhci_bot_xfer failed once: this disk goes on with the three phases */
+    uint8_t queue_fail_logs;
 };
 
 struct UsbDriverState {
@@ -391,11 +394,13 @@ void release_bulk_memory(BulkTransportCtx &b, DeviceDone done) noexcept {
         b.in_ring = {};
         b.out_ring = {};
         b.xfer_buf = {};
+        b.bot_page = {};
         return;
     }
     free_dma_page(b.in_ring);
     free_dma_page(b.out_ring);
     free_dma_buffer(b.xfer_buf);
+    if (b.bot_page.md) free_dma_page(b.bot_page);
 }
 
 /* =========================================================================
@@ -1237,6 +1242,189 @@ bool xhci_bulk_xfer(const usb_stor::BulkDeviceConfig &port, bool dir_in, void *b
     return true;
 }
 
+/* One bulk TD of len bytes at dma on the endpoint's ring, not rung: TRBs never cross 64 KiB (xHCI 1.1 section
+ * 4.11.2.1), ISP on each, IOC on the last. Its TRBs' addresses and lengths go to td for matching events. */
+struct QueuedTd {
+    uint8_t dci;
+    uint8_t count;
+    bool done;
+    bool have_got;
+    uint32_t cc;
+    uint32_t got;
+    uint64_t trb[8];
+    uint32_t len[8];
+};
+
+bool push_bulk_td(BulkTransportCtx &b, bool dir_in, uint64_t dma, uint32_t len, QueuedTd &td) noexcept {
+    DmaPage &ring_pg = dir_in ? b.in_ring : b.out_ring;
+    uint32_t &enq = dir_in ? b.in_enq : b.out_enq;
+    uint8_t &pcs = dir_in ? b.in_pcs : b.out_pcs;
+    const uint32_t mps = dir_in ? (b.in_mps ? b.in_mps : 512u) : (b.out_mps ? b.out_mps : 512u);
+    auto *ring = reinterpret_cast<Trb *>(ring_pg.nc_va);
+    const uint64_t ring_dma = to_rp1_dma(ring_pg.pa);
+    td = {};
+    td.dci = dir_in ? b.in_dci : b.out_dci;
+    uint32_t need = 0u;
+    for (uint32_t o = 0u; o < len; ++need) {
+        const uint32_t to_64k = kXhciTrbBoundary - static_cast<uint32_t>((dma + o) & (kXhciTrbBoundary - 1u));
+        o += (len - o < to_64k) ? (len - o) : to_64k;
+    }
+    if (need == 0u || need > sizeof(td.trb) / sizeof(td.trb[0])) return false;
+    ring_reserve(ring, ring_dma, enq, pcs, need);
+    for (uint32_t off = 0u; off < len;) {
+        const uint64_t cur = dma + off;
+        const uint32_t to_64k = kXhciTrbBoundary - static_cast<uint32_t>(cur & (kXhciTrbBoundary - 1u));
+        const uint32_t chunk = (len - off < to_64k) ? (len - off) : to_64k;
+        const bool last = off + chunk >= len;
+        uint32_t td_size = 0u;
+        if (!last) {
+            const uint32_t pkts = (len - off - chunk + mps - 1u) / mps;
+            td_size = pkts > 31u ? 31u : pkts;
+        }
+        td.trb[td.count] = ring_push(ring, ring_dma, enq, pcs, static_cast<uint32_t>(cur & 0xFFFFFFFFULL),
+                                     static_cast<uint32_t>(cur >> 32), (td_size << 17) | chunk,
+                                     (kTrbNormal << 10) | (1u << 2) /* ISP */ | (last ? (1u << 5) : (1u << 4)));
+        td.len[td.count++] = chunk;
+        off += chunk;
+    }
+    return true;
+}
+
+/* A whole Bulk-Only command with one wait (BulkDeviceConfig::bot_xfer): the command wrapper on the OUT ring, the data
+ * on its ring, the status wrapper on the IN ring, both doorbells, then all three TDs' events. The device handles the
+ * phases in order; the controller runs each ring's TDs in order, and a short data phase (ISP) ends its TD and goes on
+ * to the next. Three waits of a USB round trip each become one: most of a small read's time. Any error or timeout
+ * stops and resets both endpoints past what was queued and returns false; the caller then runs BOT reset recovery. */
+bool xhci_recover_bulk_stall(const usb_stor::BulkDeviceConfig &port, bool dir_in) noexcept;
+
+/* The three phases through xhci_bulk_xfer, as bot::Transport runs them, for a disk whose queued commands failed. */
+bool bot_phases(const usb_stor::BulkDeviceConfig &port, usb_stor::bot::Exchange &x) noexcept {
+    uint32_t got = 0u;
+    if (!xhci_bulk_xfer(port, false, const_cast<uint8_t *>(x.wrapper), 31u, &got)) {
+        (void)xhci_recover_bulk_stall(port, false);
+        return false;
+    }
+    const bool data_ok = xhci_bulk_xfer(port, x.input, x.data, x.size, &x.transferred);
+    if (!data_ok) (void)xhci_recover_bulk_stall(port, x.input);
+    if (!xhci_bulk_xfer(port, true, x.status, 13u, &x.status_size)) {
+        (void)xhci_recover_bulk_stall(port, true);
+        if (!xhci_bulk_xfer(port, true, x.status, 13u, &x.status_size)) return false;
+    }
+    return data_ok;
+}
+
+enum class Queued : uint8_t { ok, failed, not_queued };
+
+Queued bot_queued(const usb_stor::BulkDeviceConfig &port, usb_stor::bot::Exchange &x) noexcept;
+
+bool xhci_bot_xfer(const usb_stor::BulkDeviceConfig &port, usb_stor::bot::Exchange &x) noexcept {
+    const Queued q = bot_queued(port, x);
+    if (q == Queued::ok) return true;
+    if (q == Queued::failed) return false; /* the caller runs BOT reset recovery and tries again */
+    return bot_phases(port, x);
+}
+
+Queued bot_queued(const usb_stor::BulkDeviceConfig &port, usb_stor::bot::Exchange &x) noexcept {
+    if (!g_usb || port.hc_idx >= kNumControllers) return Queued::failed;
+    XhciController &hc = g_usb->hc[port.hc_idx];
+    if (!hc.online) return Queued::failed;
+    platform::ScopedIoLock guard(hc.lock);
+    if (!hc.online) return Queued::failed;
+    auto *b = connected_transport(port);
+    if (!b) return Queued::failed;
+    if (b->no_queue) return Queued::not_queued;
+    if (!b->xfer_buf.va || !x.wrapper || !x.data || x.size == 0u || x.size > b->xfer_buf.size)
+        return Queued::not_queued;
+    if (!b->bot_page.md && !alloc_dma_page(b->bot_page)) return Queued::not_queued;
+
+    volatile uint8_t *page = b->bot_page.nc_va;
+    for (uint32_t i = 0u; i < 31u; ++i)
+        page[i] = x.wrapper[i];
+    for (uint32_t i = 0u; i < 13u; ++i)
+        page[64u + i] = 0u;
+    if (x.input) {
+        cpu_cache_clean_inv(b->xfer_buf.va, x.size);
+    } else {
+        mem_copy(b->xfer_buf.va, x.data, x.size);
+        cpu_cache_clean(b->xfer_buf.va, x.size);
+    }
+    __asm__ volatile("dsb st" ::: "memory");
+
+    const uint64_t page_dma = to_rp1_dma(b->bot_page.pa);
+    const uint64_t data_dma = to_rp1_dma(b->xfer_buf.pa);
+    const uint32_t in_enq0 = b->in_enq, out_enq0 = b->out_enq;
+    QueuedTd td[3]{}; /* wrapper, data, status */
+    if (!push_bulk_td(*b, false, page_dma, 31u, td[0]) || !push_bulk_td(*b, x.input, data_dma, x.size, td[1]) ||
+        !push_bulk_td(*b, true, page_dma + 64u, 13u, td[2])) {
+        (void)resync_bulk_ep_locked(hc, *b, false);
+        (void)resync_bulk_ep_locked(hc, *b, true);
+        b->no_queue = true;
+        return Queued::failed;
+    }
+    const uint64_t t0 = now_usec();
+    ring_db(hc, b->slot_id, b->out_dci);
+    ring_db(hc, b->slot_id, b->in_dci);
+
+    const uint64_t deadline = now_usec() + 5000000ULL;
+    bool failed = false;
+    while (!failed && !(td[0].done && td[1].done && td[2].done)) {
+        const uint64_t now = now_usec();
+        Trb ev{};
+        if (now >= deadline ||
+            !wait_event_type(hc, kTrbXferEvt, static_cast<uint32_t>((deadline - now) / 1000ULL) + 1u, ev,
+                             b->slot_id, 0u)) {
+            failed = true;
+            break;
+        }
+        const uint64_t at = (static_cast<uint64_t>(ev.p1) << 32) | ev.p0;
+        const uint8_t dci = static_cast<uint8_t>((ev.ctrl >> 16) & 0x1Fu);
+        for (auto &t : td) {
+            if (t.done || t.dci != dci) continue;
+            uint32_t i = 0u, before = 0u;
+            while (i < t.count && t.trb[i] != at)
+                before += t.len[i++];
+            if (i == t.count) continue;
+            const uint32_t cc = (ev.status >> 24) & 0xFFu;
+            if (cc != usb::kCompSuccess && cc != usb::kCompShortPkt) {
+                t.cc = cc;
+                failed = true;
+                break;
+            }
+            const uint32_t rem = ev.status & 0xFFFFFFu;
+            if (!t.have_got) {
+                t.got = before + (rem <= t.len[i] ? t.len[i] - rem : 0u);
+                t.have_got = true;
+            }
+            /* A short packet before the last TRB gets a second event when the controller reaches the IOC TRB. */
+            if (i + 1u == t.count) t.done = true;
+            break;
+        }
+    }
+    if (failed) {
+        if (b->queue_fail_logs < 8u) {
+            ++b->queue_fail_logs;
+            klog("[MALUM-USB] BOTQ fail %s len=%u after %llu us: cbw done=%u cc=%u | data done=%u cc=%u got=%u trbs=%u | "
+                 "csw done=%u cc=%u | in_enq %u->%u out_enq %u->%u; phases from now on\n",
+                 x.input ? "IN" : "OUT", x.size, now_usec() - t0, td[0].done, td[0].cc, td[1].done, td[1].cc,
+                 td[1].got, td[1].count, td[2].done, td[2].cc, in_enq0, b->in_enq, out_enq0, b->out_enq);
+        }
+        (void)resync_bulk_ep_locked(hc, *b, false);
+        (void)resync_bulk_ep_locked(hc, *b, true);
+        b->no_queue = true;
+        x.transferred = td[1].got;
+        return Queued::failed;
+    }
+    x.transferred = td[1].got;
+    if (x.input && x.transferred) {
+        cpu_cache_clean_inv(b->xfer_buf.va, x.transferred);
+        mem_copy(x.data, b->xfer_buf.va, x.transferred);
+    }
+    x.status_size = td[2].got;
+    for (uint32_t i = 0u; i < 13u; ++i)
+        x.status[i] = page[64u + i];
+    return Queued::ok;
+}
+
 bool xhci_recover_bulk_stall(const usb_stor::BulkDeviceConfig &port, bool dir_in) noexcept {
     if (!g_usb || port.hc_idx >= kNumControllers) return false;
     XhciController &hc = g_usb->hc[port.hc_idx];
@@ -1816,6 +2004,16 @@ void enumerate_device_locked(XhciController &hc, uint32_t port_idx, uint32_t spe
                 scfg.bulk_xfer = xhci_bulk_xfer;
                 scfg.recover_stall = xhci_recover_bulk_stall;
                 scfg.reset_recovery = xhci_bot_reset_recovery;
+#ifdef MALUM_XHCI_VL805
+                /* One wait per command instead of three, opt-in (malum_bot_queue=1). Measured on the 8 GB board with a
+                 * SATA SSD in an ASM1153E enclosure: the data was right (checksums), but 1 MiB reads ran at 43 MB/s
+                 * instead of 221 (each command ~5 ms late, as if the VL805 saw the queued status TD late), and a
+                 * command wrapper queued just after the OUT ring wrapped came back STALL (cc 6). After any failure
+                 * the disk goes on with the phases. */
+                uint32_t queue_arg = 0u;
+                (void)kpi_PE_parse_boot_argn("malum_bot_queue", &queue_arg, sizeof(queue_arg));
+                if (queue_arg) scfg.bot_xfer = xhci_bot_xfer;
+#endif
                 scfg.vid = vid;
                 scfg.pid = pid;
                 scfg.max_xfer_bytes = b->xfer_buf.size;

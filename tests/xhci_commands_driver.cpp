@@ -64,6 +64,7 @@ struct BulkTransportCtx {
     uint8_t in_dci, out_dci;
     DmaPage in_ring, out_ring;
     DmaBuffer xfer_buf;
+    DmaPage bot_page; /* xhci_bot_xfer's wrappers; stays empty here */
 };
 struct XhciController {
     uint8_t idx;

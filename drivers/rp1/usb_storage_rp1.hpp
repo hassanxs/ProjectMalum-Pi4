@@ -18,11 +18,17 @@ struct IOService;
 namespace malum::usb_stor {
 
 struct BulkDeviceConfig;
+namespace bot {
+struct Exchange;
+}
 using BulkXferFn = bool (*)(const BulkDeviceConfig &port, bool dir_in, void *buf, uint32_t len,
                             uint32_t *got_out) noexcept;
 using RecoverFn = bool (*)(const BulkDeviceConfig &port, bool dir_in) noexcept;
 /* BOT Reset Recovery (USB MSC BOT 1.0 §5.3.4). Returns false if the class reset itself failed. */
 using ResetRecoveryFn = bool (*)(const BulkDeviceConfig &port) noexcept;
+/* Optional: one whole BOT command (wrapper, data, status) queued at once and waited for once
+ * (usb_bulk_storage.hpp, bot::Exchange). False: the transport failed and the host reset its side. */
+using BotXferFn = bool (*)(const BulkDeviceConfig &port, bot::Exchange &exchange) noexcept;
 
 struct BulkDeviceConfig {
     IOService *host;
@@ -43,6 +49,7 @@ struct BulkDeviceConfig {
     uint8_t slot_id;
     uint8_t proto;
     bool is_superspeed;
+    BotXferFn bot_xfer; /* null: the three phases one after the other through bulk_xfer */
 };
 
 /* Attaching a transport goes through bot::Probe (usb_bulk_storage.hpp), which the xHCI

@@ -898,6 +898,76 @@ void test_usb_bot() {
     assert(d.run() == Failure::device);
     d = {};
     assert(d.run(Command{}) == Failure::command && d.calls == 0);
+
+    /* BulkDeviceConfig::bot_xfer: the whole command queued at once. The same wrapper and the same outcomes as the
+     * three phases; INQUIRY / REQUEST SENSE and commands without data keep the phases. */
+    struct Queued {
+        uint8_t request[31]{};
+        uint8_t response[13] = {'U', 'S', 'B', 'S', 4, 3, 2, 1};
+        unsigned exchanges = 0;
+        unsigned phase_calls = 0;
+        unsigned data_bytes = 512;
+        unsigned status_bytes = 13;
+        bool fail = false;
+
+        static bool exchange(const BulkDeviceConfig &port, Exchange &x) noexcept {
+            auto &q = *static_cast<Queued *>(port.transport_ctx);
+            ++q.exchanges;
+            std::memcpy(q.request, x.wrapper, sizeof(q.request));
+            x.transferred = q.data_bytes;
+            if (q.fail) return false;
+            std::memcpy(x.status, q.response, sizeof(q.response));
+            x.status_size = q.status_bytes;
+            return true;
+        }
+        static bool phase(const BulkDeviceConfig &port, bool input, void *p, uint32_t size, uint32_t *done) noexcept {
+            auto &q = *static_cast<Queued *>(port.transport_ctx);
+            ++q.phase_calls;
+            if (input && size == 13) std::memcpy(p, q.response, 13);
+            *done = size;
+            return true;
+        }
+        Failure run(Command c, unsigned bytes = 512, bool input = true) {
+            BulkDeviceConfig cfg{};
+            cfg.transport_ctx = this;
+            cfg.bulk_xfer = phase;
+            cfg.bot_xfer = exchange;
+            uint8_t buf[512]{};
+            return Transport(cfg).execute(0x01020304, c, input, bytes ? buf : nullptr, bytes).failure;
+        }
+    };
+    const auto read1 = blocks(false, false, 7, 1);
+    Queued q;
+    assert(q.run(read1) == Failure::none && q.exchanges == 1 && q.phase_calls == 0);
+    /* The wrapper send() builds: tag, 512 bytes, data in, LUN 0, READ(10) of LBA 7, one block. */
+    const uint8_t read_wrapper[31] = {'U', 'S', 'B', 'C', 4, 3, 2, 1, 0, 2, 0, 0, 128, 0, 10, 0x28, 0, 0, 0, 0, 7, 0, 0, 1};
+    assert(std::memcmp(q.request, read_wrapper, 31) == 0);
+    q = {};
+    assert(q.run(blocks(true, false, 7, 1), 512, false) == Failure::none && q.request[12] == 0);
+    q = {};
+    q.data_bytes = 100;
+    assert(q.run(read1) == Failure::short_data);
+    q = {};
+    q.response[8] = 1;
+    assert(q.run(read1) == Failure::residue);
+    q = {};
+    q.response[12] = 1;
+    assert(q.run(read1) == Failure::device);
+    for (unsigned i = 0; i < 8; ++i) {
+        q = {};
+        q.response[i] ^= 1;
+        assert(q.run(read1) == Failure::invalid_status);
+    }
+    q = {};
+    q.status_bytes = 12;
+    assert(q.run(read1) == Failure::invalid_status);
+    q = {};
+    q.fail = true;
+    assert(q.run(read1) == Failure::data);
+    q = {};
+    assert(q.run(inquiry, 36) != Failure::command && q.exchanges == 0 && q.phase_calls == 3);
+    q = {};
+    assert(q.run(flush, 0, false) == Failure::none && q.exchanges == 0 && q.phase_calls == 2);
     assert(d.run(Command{17, {}}) == Failure::command && d.calls == 0);
 }
 

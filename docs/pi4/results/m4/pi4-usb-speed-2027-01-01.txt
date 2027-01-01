@@ -10,3 +10,8 @@
 #
 # Polling stays the default. Most of the CPU time of small reads is the per-transfer path (macOS's block layers, two
 # copies: DMA buffer -> bounce buffer -> caller, with cache maintenance), which interrupts don't change.
+#
+# Queued Bulk-Only commands (wrapper, data and status queued at once, one wait; malum_bot_queue=1, off by default):
+#   checksums of 256 MiB read in 1 MiB blocks and 64 MiB in 4 KiB blocks matched the image (91aaed83..., 8305521c...);
+#   but 1 MiB reads ran at 43 MB/s (each command ~5 ms late), and one command wrapper queued right after the OUT ring
+#   wrapped came back STALL (completion code 6); the disk then went on with the three phases at the usual speed.

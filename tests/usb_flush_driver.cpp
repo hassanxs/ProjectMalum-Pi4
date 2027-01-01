@@ -21,10 +21,14 @@ const char *g_case = "";
     } while (0)
 
 namespace malum::usb_stor {
+namespace bot {
+struct Exchange;
+}
 struct BulkDeviceConfig {
     bool (*bulk_xfer)(const BulkDeviceConfig &, bool input, void *bytes, uint32_t size, uint32_t *actual);
     void (*recover_stall)(const BulkDeviceConfig &, bool input);
     bool (*reset_recovery)(const BulkDeviceConfig &);
+    bool (*bot_xfer)(const BulkDeviceConfig &, bot::Exchange &); /* unused here: the flush has no data phase */
 };
 } // namespace malum::usb_stor
 
