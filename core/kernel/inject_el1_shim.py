@@ -20,6 +20,7 @@ import argparse
 import os
 import struct
 import subprocess
+import sys
 from pathlib import Path
 
 import clang_tools
@@ -169,6 +170,7 @@ CPU_PROFILES = {
         + ("-mcpu=cortex-a72+nocrypto", "-mno-outline-atomics", "-DMALUM_NO_LSE", "-DMALUM_NO_PAN", "-DMALUM_NO_FP16",
            "-DMALUM_V8_0_EL0", "-DMALUM_V8_0_SMP"),  # SMP: user atomics must be naturally aligned (Pumila's --smp)
         "slot_march": "armv8-a",
+        "slot_asflags": ("--defsym", "MALUM_V8_0=1"),  # flagm_fast.S hands user atomics to v8_0_lse_fast.S
         "hw_crypt_march": "armv8-a",
         "v8_0": True,
     },
@@ -733,7 +735,9 @@ SECTIONS {{
 ASSERT(SIZEOF(.extra) == 0, "{name}.S must be pure .text")
 """
     if clang_tools.enabled():
-        linked = clang_tools.build(work, [SRC / f"{name}.S"], ["-march=" + _cpu["slot_march"]], script, defsyms)
+        asflags = [f"-Wa,{f}" for f in _cpu.get("slot_asflags", ())]
+        linked = clang_tools.build(work, [SRC / f"{name}.S"], ["-march=" + _cpu["slot_march"], *asflags], script,
+                                   defsyms)
         code = clang_tools.text_only(linked, f"{name}.S")
         syms = {k: v for k, v in linked.globals.items() if k not in defsyms}
     else:
@@ -750,8 +754,8 @@ ASSERT(SIZEOF(.extra) == 0, "{name}.S must be pure .text")
 def gnu_slot(work: Path, name: str, script: str, defsyms: dict[str, int]) -> tuple[bytes, dict[str, int]]:
     lds, obj, elf, binf = (work / f"{name}{ext}" for ext in (".ld", ".o", ".elf", ".bin"))
     lds.write_text(script)
-    subprocess.run(["aarch64-linux-gnu-as", "-march=" + _cpu["slot_march"], str(SRC / f"{name}.S"), "-o", str(obj)],
-                   check=True)
+    subprocess.run(["aarch64-linux-gnu-as", "-march=" + _cpu["slot_march"], *_cpu.get("slot_asflags", ()),
+                    str(SRC / f"{name}.S"), "-o", str(obj)], check=True)
     subprocess.run(
         ["aarch64-linux-gnu-ld", "--build-id=none", "-T", str(lds),
          *(f"--defsym={k}={v:#x}" for k, v in defsyms.items()), str(obj), "-o", str(elf)],
@@ -826,13 +830,16 @@ FLAGM_DEFSYMS: dict[str, int] = {
 }
 
 
-def link_flagm_fast(work: Path, shim_syms: dict[str, int]) -> tuple[bytes, dict[str, int]]:
+def link_flagm_fast(work: Path, shim_syms: dict[str, int],
+                    extra: dict[str, int] | None = None) -> tuple[bytes, dict[str, int]]:
     """Assemble and link flagm_fast.S at FLAGM_FAST_VA against the shim's symbols (from compile_shim); return
     its code and its global symbols."""
     fp_regs = shim_syms.get("flagm_fp_regs")
     if fp_regs is None or not SHIM_VA <= fp_regs < FLAGM_FAST_VA:
         raise RuntimeError("the EL1 shim has no flagm_fp_regs for flagm_fast.S to call")
-    defsyms = {**FLAGM_DEFSYMS, "flagm_fp_regs": fp_regs}
+    if _cpu["v8_0"] and extra is None:  # flagm_fast.S calls v8_0_lse_fast.S in the SIMD slot
+        extra = {"v8_lse_fast": compile_v8_0_simd(work)[1]["v8_lse_fast"]}
+    defsyms = {**FLAGM_DEFSYMS, "flagm_fp_regs": fp_regs, **(extra or {})}
     return link_slot(work, "flagm_fast", FLAGM_FAST_VA, FLAGM_FAST_SLOT, defsyms)
 
 
@@ -1161,6 +1168,8 @@ CLEAN_POU_DCACHE_REGION_ORIG = (0xD5033F9F, 0xD65F03C0)
 # as Pumila's PI3_SIMD_VA.
 # With it a board's kext goes above V8_0_SIMD_VA + V8_0_SIMD_SLOT.
 V8_0_SIMD_VA = V8_0_EL1_VA + V8_0_EL1_SLOT
+# v8_0_lse_inline.py's veneers: the upper half of the EL1 handlers' slot, which use less than 8 KiB.
+V8_0_INLINE_VA = V8_0_EL1_VA + 0x2000
 V8_0_SIMD_SLOT = 0x4000
 
 # fleh_dispatch64 saves ESR/FAR/ELR into the saved state (x0), then for exceptions from EL0 calls recount's
@@ -1176,6 +1185,15 @@ XNU_FLEH_SAVED_STATE_READS = (
 # always so without PAC, and an EL2 that traps SCTLR writes (HCR_EL2.TVM, the shadow MMU) takes every one of them.
 # tbnz w0, #31 -> b: treat it as on. The bits do nothing on these cores.
 PAC_ENABLE = (0xFFFFFE0009ECDAE4, 0x37F80100, 0x14000008)
+# The same check on the IRQ, FIQ and SError entries from user space, and its counterpart on the way out, which clears
+# the bits again for a thread whose keys are off (tbz w1, #0 -> b). On a core without PAC the bits read as 0, so
+# every one of these wrote SCTLR_EL1: 3.9 million EL2 traps in 200 process starts on the Pi 4, 92 % of its MSR traps.
+PAC_SCTLR_SITES = (
+    (0xFFFFFE0009ECDD24, 0x37F80100, 0x14000008),  # IRQ from EL0:    tbnz w0, #31 -> b
+    (0xFFFFFE0009ECDF68, 0x37F80100, 0x14000008),  # FIQ from EL0
+    (0xFFFFFE0009ECE1AC, 0x37F80100, 0x14000008),  # SError from EL0
+    (0xFFFFFE0009ECEB88, 0x36000121, 0x14000009),  # return to EL0: tbz w1, #0, skip -> b skip
+)
 
 
 def compile_v8_0_el1(work: Path) -> tuple[bytes, dict[str, int]]:
@@ -1186,7 +1204,10 @@ def compile_v8_0_el1(work: Path) -> tuple[bytes, dict[str, int]]:
 
 def compile_v8_0_simd(work: Path) -> tuple[bytes, dict[str, int]]:
     """v8_0_simd.c for the shim, linked into its slot and scanned for ARMv8.0."""
-    return _v8_0_slot(work, "v8_0_simd", V8_0_SIMD_VA, V8_0_SIMD_SLOT, ("v8_0_simd.c", "v8_0_el0_atomics.c"), {},
+    return _v8_0_slot(work, "v8_0_simd", V8_0_SIMD_VA, V8_0_SIMD_SLOT,
+                      ("v8_0_simd.c", "v8_0_el0_atomics.c", "v8_0_lse_fast.S"),
+                      {n: FLAGM_DEFSYMS[n] for n in ("flagm_ptov_table", "flagm_real_phys_size", "flagm_gphys_base",
+                                                     "flagm_gvirt_base")},
                       "SIMD and user-space atomics")
 
 
@@ -1264,7 +1285,7 @@ def ensure_v8_0_el1(kc: bytearray, code: bytes, syms: dict[str, int], *, allow_a
 
 def ensure_v8_0_kernel_patches(kc: bytearray, *, allow_already_patched: bool = False) -> int:
     """The fleh saved-state reads and PAC_ENABLE; returns how many words changed."""
-    sites = (*XNU_FLEH_SAVED_STATE_READS, PAC_ENABLE)
+    sites = (*XNU_FLEH_SAVED_STATE_READS, PAC_ENABLE, *PAC_SCTLR_SITES)
     for va, orig, new in sites:
         got = rd32(kc, va)
         if got != orig and not (allow_already_patched and got == new):
@@ -1324,7 +1345,8 @@ def main(argv: list[str] | None = None) -> None:
     else:
         shim, syms = compile_shim(args.work_dir)
     cache_code, cache_syms = link_cache_support(args.work_dir)
-    flagm_code, flagm_syms = link_flagm_fast(args.work_dir, syms)
+    flagm_code, flagm_syms = link_flagm_fast(
+        args.work_dir, syms, {"v8_lse_fast": v8_slots[1][1]["v8_lse_fast"]} if v8_slots is not None else None)
     gate_code, gate_syms = link_image4_gate(args.work_dir)
     kc = bytearray(args.kc_in.read_bytes())
     if args.reinject:
@@ -1385,9 +1407,16 @@ def main(argv: list[str] | None = None) -> None:
         v8_new = ensure_v8_0_el1(kc, v8_code, v8_syms, allow_already_patched=args.reinject)
         print(f"[EL1-SHIM] ARMv8.0 LSE and crypto at EL1: {len(v8_code)} B @ {V8_0_EL1_VA:#x}, EL1 sync vectors "
               f"{'newly patched' if v8_new else 'already patched'}")
+        if len(v8_code) > V8_0_INLINE_VA - V8_0_EL1_VA:
+            raise RuntimeError(f"EL1 handlers ({len(v8_code)} B) run into the inline atomics at {V8_0_INLINE_VA:#x}")
+        import v8_0_lse_inline
+        inline = v8_0_lse_inline.install(kc, sys.modules[__name__], V8_0_INLINE_VA, V8_0_EL1_VA + V8_0_EL1_SLOT,
+                                         allow_already_patched=args.reinject)
+        print(f"[EL1-SHIM] ARMv8.0 inline atomics: {len(v8_0_lse_inline.SITES)} busy kernel sites, {inline} B of "
+              f"veneers @ {V8_0_INLINE_VA:#x}")
         n = ensure_v8_0_kernel_patches(kc, allow_already_patched=args.reinject)
         print(f"[EL1-SHIM] ARMv8.0 fleh saved-state reads and PAC_ENABLE: {n} of "
-              f"{len(XNU_FLEH_SAVED_STATE_READS) + 1} words newly patched")
+              f"{len(XNU_FLEH_SAVED_STATE_READS) + 1 + len(PAC_SCTLR_SITES)} words newly patched")
 
     tmp = args.kc_out.with_name(args.kc_out.name + ".tmp")
     tmp.write_bytes(kc)

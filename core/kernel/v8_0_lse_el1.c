@@ -87,8 +87,24 @@ static inline void say_alive(void) {
     __asm__ volatile("hvc #0" : "+r"(x0) : : "x1", "x2", "x3", "memory");
 }
 
+/* Where the emulated instructions are: when the counter's low 12 bits are 0, tell EL2 the address (HVC 0x77770024),
+ * which keeps a histogram for the speed work (what to run inline next, v8_0_lse_inline.py). */
+static inline void sample_site(uint64_t pc) {
+#ifdef MALUM_V8_0_NO_ALIVE
+    (void)pc;
+    return;
+#endif
+    uint64_t now;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+    if ((now & 0xfffu) != 0u) return;
+    register uint64_t x0 __asm__("x0") = 0x77770024ULL;
+    register uint64_t x1 __asm__("x1") = pc;
+    __asm__ volatile("hvc #0" : "+r"(x0) : "r"(x1) : "x2", "x3", "memory");
+}
+
 int malum_el1_lse_emulate(LseFrame *f) {
     say_alive();
+    sample_site(f->elr);
     uint32_t w = *(const volatile uint32_t *)f->elr;
     uint32_t sz = (w >> 30) & 3u;
     uint32_t bytes = 1u << sz;

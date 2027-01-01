@@ -107,6 +107,11 @@ flagm_fast_entry:
     stp     x2, x3, [sp, #16]
     stp     x4, x5, [sp, #32]
     stp     x6, x7, [sp, #48]
+.ifdef MALUM_V8_0
+    adr     x0, 1f                          // ARMv8.0 cores have no atomics: v8_0_lse_fast.S, before the kext's ABI
+    b       v8_lse_fast
+1:
+.endif
 
     adrp    x0, flagm_trap_abi
     add     x0, x0, #:lo12:flagm_trap_abi

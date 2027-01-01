@@ -78,7 +78,44 @@ static inline void wr32(uintptr_t a, uint32_t v) { *(volatile uint32_t *)a = v; 
 /* EL2 shares the PL011 with the kernel. While the kernel has it switched off (CR without UARTEN and TXE, as during
  * its own set-up) a character would never leave and the FIFO would fill for good: drop it instead. The wait for room
  * is bounded for the same reason. */
+static void uart_putc_raw(char c);
+
+/* With four cores in EL2, their lines came out mixed character by character. A core holds the console from its first
+ * character to the end of the line. Only once EL2's MMU is on (g_print_lock_on): exclusives need cacheable memory. A
+ * core that waits 10 ms takes the console anyway, so one that stops mid-line can't silence the others. */
+static unsigned g_print_lock, g_print_lock_on;
+static int g_print_owner = -1;
+
+static void print_own(void) {
+    if (!g_print_lock_on) return;
+    const int cpu = (int)cpu_index();
+    if (__atomic_load_n(&g_print_owner, __ATOMIC_RELAXED) == cpu) return;
+    uint64_t start, now;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(start));
+    while (__atomic_exchange_n(&g_print_lock, 1u, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
+        if (now - start > 240000u) break; /* 10 ms */
+    }
+    __atomic_store_n(&g_print_owner, cpu, __ATOMIC_RELAXED);
+}
+
+static void print_release(void) {
+    if (!g_print_lock_on) return;
+    __atomic_store_n(&g_print_owner, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_print_lock, 0u, __ATOMIC_RELEASE);
+}
+
 static void uart_putc(char c) {
+    print_own();
+    if (c == '\n') {
+        uart_putc_raw(c);
+        print_release();
+        return;
+    }
+    uart_putc_raw(c);
+}
+
+static void uart_putc_raw(char c) {
 #ifndef PI4_EL2_QEMU /* QEMU's PL011 resets with UARTEN clear and sends anyway */
     if ((rd32(PI4_UART_BASE + 0x30) & 0x101u) != 0x101u) return;
 #endif
@@ -182,7 +219,13 @@ static void el2_setup_cpu(uint64_t cpu) {
     __asm__ volatile("msr cntvoff_el2, %0" ::"r"(0ULL));
     __asm__ volatile("msr cptr_el2, %0" ::"r"(0x33ffULL)); /* no FP/SIMD traps */
     /* Reset leaves these unknown and the OS lock on, which would mask the software steps the shadow MMU uses. */
-    __asm__ volatile("mrs x9, pmcr_el0\nubfx x9, x9, #11, #5\nmsr mdcr_el2, x9" ::: "x9");
+    /* PMU: counters 0-1 are the guest's (HPMN = 2); EL2 keeps 2-5 for the census (HPME enables them whatever the
+     * guest does with PMCR): cycles at EL1, at EL0, at EL2, and undefined-instruction exceptions (A72 event 0x81). */
+    __asm__ volatile("msr mdcr_el2, %0" ::"r"(2ULL | (1ULL << 7)));
+    __asm__ volatile("msr pmevtyper2_el0, %0\nmsr pmevtyper3_el0, %1\nmsr pmevtyper4_el0, %2\nmsr pmevtyper5_el0, %3"
+                     ::"r"((1ULL << 30) | 0x11ULL), "r"((1ULL << 31) | 0x11ULL),
+                     "r"((1ULL << 31) | (1ULL << 30) | (1ULL << 27) | 0x11ULL), "r"((1ULL << 27) | 0x81ULL));
+    __asm__ volatile("msr pmcntenset_el0, %0\nisb" ::"r"(0x3cULL));
     __asm__ volatile("msr hstr_el2, xzr\nmsr mdscr_el1, xzr\nmsr oslar_el1, xzr");
     __asm__ volatile("msr vpidr_el2, %0" ::"r"(midr));
     __asm__ volatile("msr vmpidr_el2, %0" ::"r"(0x80000000ULL | cpu));
@@ -228,7 +271,159 @@ static inline void mon_clean(void) {
     __asm__ volatile("dc civac, %0\ndsb sy" ::"r"(&g_mon) : "memory");
 }
 
+/* Trap census (speed work): per core, how many traps of each kind and how long EL2 took for them, and the system
+ * registers behind the MSR/MRS traps. CPU 0's heartbeat prints the sum. */
+enum { T_SYS, T_S2_PT, T_S2_GICC, T_S2_UART, T_S2_OTHER, T_HVC_PT, T_HVC, T_WFE, T_WFI, T_OTHER, T_KINDS };
+static const char *const g_kind_names[T_KINDS] = {"sys", "s2pt", "s2gicc", "s2uart", "s2other", "hvcpt", "hvc", "wfe",
+                                                  "wfi(idle)", "other"};
+#define CENSUS_SYS_SLOTS 24u
+struct cpu_census {
+    uint64_t enter;
+    uint32_t kind, sys_key;
+    uint64_t n[T_KINDS], ticks[T_KINDS];
+    uint32_t pmu_last[4];
+    uint64_t pmu[4]; /* cycles EL1, EL0, EL2, undefined-instruction exceptions */
+    struct {
+        uint32_t key, used;
+        uint64_t n, ticks;
+    } sys[CENSUS_SYS_SLOTS];
+} __attribute__((aligned(64)));
+static struct cpu_census g_census[PI4_CPUS];
+#define CENSUS(k) (g_census[cpu_index()].kind = (k))
+
+static void census_enter(uint32_t ec, uint32_t iss, const TrapFrame *tf) {
+    struct cpu_census *c = &g_census[cpu_index()];
+    c->enter = SYSREG(cntpct_el0);
+    c->sys_key = 0;
+    if (ec == 0x18u) {
+        c->kind = T_SYS;
+        c->sys_key = (iss & ~(0x1fu << 5)) | 0x80000000u; /* without Rt */
+    } else if (ec == 0x24u) {
+        c->kind = T_S2_OTHER;
+    } else if (ec == 0x16u || ec == 0x17u) {
+        c->kind = tf->x[0] == MALUM_HVC_PT_ATOMIC ? T_HVC_PT : T_HVC;
+    } else if (ec == 0x01u) {
+        c->kind = (iss & 1u) ? T_WFE : T_WFI;
+    } else {
+        c->kind = T_OTHER;
+    }
+}
+
+static void census_exit(void) {
+    struct cpu_census *c = &g_census[cpu_index()];
+    const uint64_t dt = SYSREG(cntpct_el0) - c->enter;
+    uint32_t now[4];
+    __asm__ volatile("mrs %0, pmevcntr2_el0\nmrs %1, pmevcntr3_el0\nmrs %2, pmevcntr4_el0\nmrs %3, pmevcntr5_el0"
+                     : "=r"(now[0]), "=r"(now[1]), "=r"(now[2]), "=r"(now[3]));
+    for (int i = 0; i < 4; ++i) {
+        c->pmu[i] += (uint32_t)(now[i] - c->pmu_last[i]);
+        c->pmu_last[i] = now[i];
+    }
+    c->n[c->kind]++;
+    c->ticks[c->kind] += dt;
+    if (c->sys_key) {
+        for (uint32_t i = 0; i < CENSUS_SYS_SLOTS; ++i) {
+            if (c->sys[i].used && c->sys[i].key != c->sys_key) continue;
+            c->sys[i].used = 1;
+            c->sys[i].key = c->sys_key;
+            c->sys[i].n++;
+            c->sys[i].ticks += dt;
+            break;
+        }
+    }
+}
+
+/* Sampled kernel sites of emulated instructions (HVC 0x77770024 from v8_0_lse_el1.c). */
+#define SITE_SLOTS 256u
+static struct {
+    uint64_t pc, n;
+} g_sites[SITE_SLOTS];
+static uint64_t g_sites_dropped;
+static unsigned g_sites_lock;
+
+static void sites_print(void) {
+    uart_puts("[PI4-CENSUS] emulated kernel sites (pc:samples), top 24 of ");
+    uint32_t used = 0;
+    while (used < SITE_SLOTS && g_sites[used].n) ++used;
+    uart_hex(used);
+    uart_puts(", dropped ");
+    uart_hex(g_sites_dropped);
+    uart_puts(":");
+    uint64_t shown[SITE_SLOTS / 64u];
+    for (uint32_t i = 0; i < SITE_SLOTS / 64u; ++i) shown[i] = 0;
+    for (uint32_t k = 0; k < 24u; ++k) {
+        uint32_t best = SITE_SLOTS;
+        for (uint32_t i = 0; i < used; ++i)
+            if (!(shown[i / 64u] >> (i % 64u) & 1u) && (best == SITE_SLOTS || g_sites[i].n > g_sites[best].n)) best = i;
+        if (best == SITE_SLOTS) break;
+        shown[best / 64u] |= 1ULL << (best % 64u);
+        uart_puts(" ");
+        uart_hex(g_sites[best].pc);
+        uart_puts(":");
+        uart_hex(g_sites[best].n);
+    }
+    uart_puts("\n");
+}
+
+static void census_print(void) {
+    uart_puts("[PI4-CENSUS] kind:count/ms");
+    for (uint32_t k = 0; k < T_KINDS; ++k) {
+        uint64_t n = 0, ticks = 0;
+        for (uint32_t c = 0; c < PI4_CPUS; ++c) {
+            n += g_census[c].n[k];
+            ticks += g_census[c].ticks[k];
+        }
+        uart_puts(" ");
+        uart_puts(g_kind_names[k]);
+        uart_puts(":");
+        uart_hex(n);
+        uart_puts("/");
+        uart_hex(ticks / 24000u);
+    }
+    {
+        uint64_t p[4] = {0, 0, 0, 0};
+        for (uint32_t c = 0; c < PI4_CPUS; ++c)
+            for (int i = 0; i < 4; ++i) p[i] += g_census[c].pmu[i];
+        uart_puts("\n[PI4-CENSUS] pmu Mcycles el1 ");
+        uart_hex(p[0] >> 20);
+        uart_puts(" el0 ");
+        uart_hex(p[1] >> 20);
+        uart_puts(" el2 ");
+        uart_hex(p[2] >> 20);
+        uart_puts(" undef-exceptions ");
+        uart_hex(p[3]);
+    }
+    uart_puts("\n[PI4-CENSUS] sysreg (op0 op1 CRn CRm op2, dir 1=read):count/ms");
+    for (uint32_t i = 0; i < CENSUS_SYS_SLOTS; ++i) {
+        const uint32_t key = g_census[0].sys[i].key;
+        if (!g_census[0].sys[i].used) break;
+        uint64_t n = 0, ticks = 0;
+        for (uint32_t c = 0; c < PI4_CPUS; ++c)
+            for (uint32_t j = 0; j < CENSUS_SYS_SLOTS; ++j)
+                if (g_census[c].sys[j].used && g_census[c].sys[j].key == key) {
+                    n += g_census[c].sys[j].n;
+                    ticks += g_census[c].sys[j].ticks;
+                }
+        uart_puts(" ");
+        uart_hex((key >> 20) & 3u);
+        uart_puts(",");
+        uart_hex((key >> 14) & 7u);
+        uart_puts(",");
+        uart_hex((key >> 10) & 15u);
+        uart_puts(",");
+        uart_hex((key >> 1) & 15u);
+        uart_puts(",");
+        uart_hex((key >> 17) & 7u);
+        uart_puts(key & 1u ? "r:" : "w:");
+        uart_hex(n);
+        uart_puts("/");
+        uart_hex(ticks / 24000u);
+    }
+    uart_puts("\n");
+}
+
 void el2_sync_exit(void) {
+    census_exit();
     g_mon.in_el2 = 0;
     mon_clean();
 }
@@ -378,6 +573,21 @@ static void handle_call(TrapFrame *tf) {
         tf->x[0] = 0ULL;
         break;
     case 0x77770001ULL: /* the shim: a user instruction it can't emulate (the program gets SIGILL); first 16 */
+    case 0x77770024ULL: { /* EL1 emulation: a sampled address of an emulated kernel instruction */
+        const uint64_t pc = tf->x[1];
+        smp_lock(&g_sites_lock);
+        uint32_t i = 0;
+        while (i < SITE_SLOTS && g_sites[i].n && g_sites[i].pc != pc) ++i;
+        if (i < SITE_SLOTS) {
+            g_sites[i].pc = pc;
+            g_sites[i].n++;
+        } else {
+            g_sites_dropped++;
+        }
+        smp_unlock(&g_sites_lock);
+        tf->x[0] = 0ULL;
+        break;
+    }
     case 0x77770023ULL: { /* the shim: a user instruction it can't handle; retry (0) unless the same one again (1) */
         static uint64_t stale, last_pc, last_w;
         const int again = tf->x[1] == last_pc && tf->x[2] == last_w;
@@ -632,6 +842,7 @@ void el2_handle_sync(TrapFrame *tf) {
     const uint32_t iss = (uint32_t)(esr & 0x1ffffff);
 
     ++g_traps;
+    census_enter(ec, iss, tf);
     g_mon.traps = g_traps;
     g_mon.esr = esr;
     g_mon.elr = tf->elr;
@@ -645,9 +856,14 @@ void el2_handle_sync(TrapFrame *tf) {
     else if (ec == 0x24u) ++g_s2;
     else if (ec == 0x18u) ++g_sys;
     else if (ec == 0x16u || ec == 0x17u) ++g_hvc;
-    if ((ec == 0x01u && !(iss & 1u) && !(g_wfi & 0xffffu)) || !(g_traps & 0xfffffu) ||
-        ((ec == 0x16u) && tf->x[0] == 0x77770022ULL && !(g_alive & 63u)))
-        heartbeat();
+    if (cpu_index() == 0) { /* only CPU 0 prints these, so they don't interleave */
+        static uint64_t cpu0_traps;
+        if (!(++cpu0_traps & 0x7ffffu)) {
+            heartbeat();
+            census_print();
+            sites_print();
+        }
+    }
     if (ec == 0x01u && (iss & 1u)) { /* WFE: a spurious wake is allowed (see el2_setup_cpu) */
 #ifdef PI4_TRAP_WFE /* diagnostics: report where every 4,096th one waits */
         static uint64_t wfe;
@@ -730,11 +946,15 @@ void el2_handle_sync(TrapFrame *tf) {
             uart_puts("\n");
         }
         if (hpfar == 0) return; /* address unknown: let the guest retry */
+        CENSUS(T_S2_PT);
         if (shadow_mmu_handle_s2_dabt(tf, esr, far, hpfar)) return;
+        CENSUS(T_S2_OTHER);
         /* AppleVirtualPlatformARMPE probes paravirtual registers at hard-coded addresses in [0x00400000, 0x00500000),
          * which stage 2 hides here (the stub's own memory): reads give 0, writes are dropped. As Pumila's Pi 3 stub. */
         const uint64_t ipa = ((hpfar >> 4) << 12) | (far & 0xfffULL);
+        if ((ipa & ~0xfffULL) == PI4_GICC_PA) CENSUS(T_S2_GICC);
         if ((ipa & ~0xfffULL) == PI4_GICC_PA && gicc_trap(tf, esr, ipa & 0xfffULL)) return;
+        if ((ipa & ~0xfffULL) == PI4_UART_PA) CENSUS(T_S2_UART);
         if ((ipa & ~0xfffULL) == PI4_UART_PA && uart_write_trap(tf, esr, ipa & 0xfffULL)) return;
         if (ipa >= 0x00400000ULL && ipa < 0x00500000ULL) {
             /* Without a syndrome (ISV = 0, e.g. a load pair) the destination keeps its value, as on the Pi 3. */
@@ -965,6 +1185,7 @@ void el2_main(uint64_t dtb) {
     }
 
     shadow_mmu_init();
+    g_print_lock_on = 1;
     uart_puts("[PI4-EL2] shadow MMU on: stage 2 and EL2's MMU, 16 KiB guest tables shadowed in 4 KiB\n");
     const struct pi4_plan *plan = load_plan();
     if (plan) {
