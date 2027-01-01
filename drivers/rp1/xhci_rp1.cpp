@@ -33,7 +33,7 @@ namespace malum::xhci {
 namespace {
 
 /* MALUM_XHCI_VL805: the Raspberry Pi 4's one VIA VL805 behind the BCM2711's PCIe instead of the RP1's two DWC3
- * hosts (boards/experimental/raspberry-pi-4/kext/pi4_usb.cpp, xhci_vl805.hpp). */
+ * hosts (xhci_vl805.hpp, used by boards/experimental/raspberry-pi-4/kext/pi4_usb.cpp). */
 #ifdef MALUM_XHCI_VL805
 #include "xhci_vl805.hpp"
 #else
