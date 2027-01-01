@@ -1,0 +1,12 @@
+# Raspberry Pi 4 (8 GB), 2027-01-01: read speed of a 120 GB SATA SSD (Crucial BX500, ASMedia ASM1153E USB 3 enclosure,
+# Bulk-Only Transport) under macOS 27.2.1, single user, VL805 xHCI through drivers/rp1/xhci_rp1.cpp.
+# Commands in the shell: time dd if=/dev/rdisk0 of=/dev/null bs=<size> count=<n>. CPU = "sys" of time.
+#
+# block   bytes     polling (default)        interrupts, transfer spins   interrupts, transfer sleeps
+#                   malum_xhci_irq=0          (first version)              malum_xhci_irq=1
+# 1 MiB   512 MiB   221 MB/s, CPU 0.84 s      215 MB/s, CPU 0.85 s         208 MB/s, CPU 0.58 s
+# 64 KiB  256 MiB   166 MB/s, CPU 1.67 s      147 MB/s, CPU 1.87 s         130 MB/s, CPU 1.75 s
+# 4 KiB    32 MiB   27.5 MB/s, CPU 1.25 s     24 MB/s, CPU 1.42 s          22 MB/s, CPU 1.56 s
+#
+# Polling stays the default. Most of the CPU time of small reads is the per-transfer path (macOS's block layers, two
+# copies: DMA buffer -> bounce buffer -> caller, with cache maintenance), which interrupts don't change.

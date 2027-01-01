@@ -234,6 +234,8 @@ struct XhciController {
     volatile uint32_t irq_hits;
     volatile uint32_t irq_empty;
     volatile uint32_t irq_pending;
+    uint32_t irq_sleeps; /* VL805: waits that slept until the interrupt instead of spinning */
+    uint8_t xfer_wait;   /* VL805: the address a transfer sleeps on in wait_event_type */
 };
 
 inline constexpr uint32_t kMaxBulkDevs = 4u;
@@ -919,6 +921,33 @@ bool wait_event_type(XhciController &hc, uint32_t want_type, uint32_t timeout_ms
                 erdp_dirty = false;
             }
             const uint64_t elapsed = now - start;
+#ifdef MALUM_XHCI_VL805
+            /* With the VL805's interrupt working, a wait longer than 100 us sleeps until the interrupt (at most
+             * 2 ms a nap) instead of spinning: a 1 MiB read takes ~5 ms, during which the CPU is free. The wait is
+             * armed before the interrupter, so an interrupt in between ends the sleep at once. Never with the CPU's
+             * interrupts off (the halt path) or before the interrupt has passed its self-test. */
+            if (elapsed >= 100ULL && hc.irq_enabled && __atomic_load_n(&g_usb->irq_on, __ATOMIC_ACQUIRE)) {
+                const bool cpu_irqs = kpi_ml_set_interrupts_enabled(false);
+                (void)kpi_ml_set_interrupts_enabled(cpu_irqs);
+                if (cpu_irqs) {
+                    const uint64_t left_us = deadline - now;
+                    uint64_t at = 0u, delta = 0u;
+                    kpi_clock_get_uptime(&at);
+                    kpi_nanoseconds_to_absolutetime((left_us < 2000ULL ? left_us : 2000ULL) * 1000ULL, &delta);
+                    if (kpi_assert_wait_deadline(&hc.xfer_wait, kThreadUnint, at + delta) == kThreadWaiting) {
+                        op_wr32(hc, kOpUsbSts, kOpUsbStsEint);
+                        ir_wr32(hc, kIrIman, kIrImanIp | kIrImanIe);
+                        (void)ir_rd32(hc, kIrIman);
+                        if (has_pending_event(hc))
+                            (void)kpi_thread_wakeup_prim(&hc.xfer_wait, true, kThreadAwakened);
+                        (void)kpi_thread_block(nullptr);
+                        ir_wr32(hc, kIrIman, kIrImanIp);
+                        ++hc.irq_sleeps;
+                    }
+                    continue;
+                }
+            }
+#endif
             if (elapsed < 250ULL) {
                 __asm__ volatile("yield" ::: "memory");
             } else if (elapsed < 2000ULL) {
@@ -1828,7 +1857,12 @@ void xhci_interrupt(OSObject *, void *refCon, IOService *, int) noexcept {
     const uint32_t iman = ir_rd32(*hc, kIrIman);
     ir_wr32(*hc, kIrIman, kIrImanIp); /* RW1C IP, IE=0 until worker drains and re-arms */
     (void)ir_rd32(*hc, kIrIman);      /* flush posted writes before APBS acknowledge */
-#ifndef MALUM_XHCI_VL805
+#ifdef MALUM_XHCI_VL805
+    /* INTx is level-triggered: acknowledge and mask the interrupter (IMAN IP write-1-to-clear, IE off) so the line
+     * drops before the GIC is told the interrupt is done; the worker re-arms IE before it sleeps again. */
+    if (hc->online) ir_wr32(*hc, kIrIman, kIrImanIp);
+    (void)kpi_thread_wakeup_prim(&hc->xfer_wait, true, kThreadAwakened); /* a transfer sleeping in wait_event_type */
+#else
     if (hc->irq_level) rp1::msi::acknowledge(kXhciMsiLines[hc->idx]);
 #endif
     if ((sts & kOpUsbStsEint) == 0u && (iman & kIrImanIp) == 0u)
@@ -1875,8 +1909,86 @@ void stop_interrupts() noexcept {
 bool start_controller_interrupt(XhciController &hc, uint64_t rp1_bar1, bool use_level,
                                 unsigned fdt_usb_mask) noexcept {
 #ifdef MALUM_XHCI_VL805
-    (void)hc, (void)rp1_bar1, (void)use_level, (void)fdt_usb_mask, (void)&xhci_interrupt;
-    return false; /* the VL805's MSI and INTx aren't wired up yet: polling */
+    /* The VL805's INTA: GIC SPI 143, level (/arm-io/vl805-xhci, pack_pi4.py), interrupt 0 of that node. Self-tested
+     * with a No-Op command as the RP1 path does; on any failure the driver keeps polling. */
+    (void)rp1_bar1, (void)use_level, (void)fdt_usb_mask;
+    IORegistryEntry *entry = kpi_IOBSDRegistryEntryForDeviceTree(const_cast<char *>("/arm-io/vl805-xhci"));
+    auto *nub = entry ? reinterpret_cast<IOService *>(const_cast<OSObject *>(kpi_OSMetaClassBase_metaCast(
+                            reinterpret_cast<const OSObject *>(entry), "IOService")))
+                      : nullptr;
+    if (!nub) {
+        klog("[MALUM-USB] xHCI%u irq setup failed (no /arm-io/vl805-xhci nub)\n", hc.idx);
+        return false;
+    }
+    {
+        platform::ScopedIoLock guard(hc.lock);
+        if (!hc.online) return false;
+        ir_wr32(hc, kIrIman, kIrImanIp);
+        Trb stale{};
+        while (poll_event(hc, stale)) {
+            if (((stale.ctrl >> 10) & 0x3Fu) == kTrbXferEvt) dispatch_hid_xfer_event_locked(hc, stale);
+        }
+        flush_erdp(hc);
+        op_wr32(hc, kOpUsbSts, kOpUsbStsEint);
+        ir_wr32(hc, kIrIman, kIrImanIp);
+        (void)ir_rd32(hc, kIrIman);
+        ir_wr32(hc, kIrImod, 0u);
+    }
+    hc.irq_level = true;
+    const char *fail = nullptr;
+    bool registered = false, enabled = false;
+    if (kpi_IOService_registerInterrupt(nub, 0, reinterpret_cast<OSObject *>(nub), xhci_interrupt, &hc) !=
+        kIOReturnSuccess) {
+        fail = "register-irq";
+    } else {
+        registered = true;
+        if (kpi_IOService_enableInterrupt(nub, 0) != kIOReturnSuccess) {
+            fail = "enable-irq";
+        } else {
+            enabled = true;
+            const uint32_t hits_before = __atomic_load_n(&hc.irq_hits, __ATOMIC_ACQUIRE);
+            bool cmd_ok = false;
+            {
+                platform::ScopedIoLock guard(hc.lock);
+                if (hc.online) {
+                    const uint32_t cmd = op_rd32(hc, kOpUsbCmd);
+                    if ((cmd & kOpUsbCmdInte) == 0u) op_wr32(hc, kOpUsbCmd, cmd | kOpUsbCmdInte);
+                    flush_erdp(hc);
+                    op_wr32(hc, kOpUsbSts, kOpUsbStsEint);
+                    ir_wr32(hc, kIrIman, kIrImanIp | kIrImanIe);
+                    (void)ir_rd32(hc, kIrIman);
+                    Trb comp{};
+                    cmd_ok = submit_cmd(hc, 0u, 0u, 0u, (kTrbNoOpCmd << 10), comp);
+                }
+            }
+            bool fired = false;
+            for (uint32_t ms = 0u; cmd_ok && ms < 20u && !fired; ++ms) {
+                fired = __atomic_load_n(&hc.irq_hits, __ATOMIC_ACQUIRE) > hits_before;
+                if (!fired) kpi_IOSleep(1u);
+            }
+            if (!cmd_ok) fail = "noop-cmd";
+            else if (!fired) fail = "selftest-timeout";
+        }
+    }
+    {
+        platform::ScopedIoLock guard(hc.lock);
+        if (hc.online) {
+            ir_wr32(hc, kIrIman, kIrImanIp);
+            ir_wr32(hc, kIrImod, kIrImodDefault);
+            (void)ir_rd32(hc, kIrIman);
+        }
+    }
+    if (!fail) {
+        hc.irq_nub = nub;
+        hc.irq_enabled = true;
+        klog("[MALUM-USB] xHCI%u interrupt-driven (VL805 INTA, GIC SPI 143, level)\n", hc.idx);
+        return true;
+    }
+    if (enabled) (void)kpi_IOService_disableInterrupt(nub, 0);
+    if (registered) (void)kpi_IOService_unregisterInterrupt(nub, 0);
+    klog("[MALUM-USB] xHCI%u irq setup failed (stage=%s, hits=%u); polling\n", hc.idx, fail,
+         __atomic_load_n(&hc.irq_hits, __ATOMIC_ACQUIRE));
+    return false;
 #else
     const uint32_t line = kXhciMsiLines[hc.idx];
     const uint32_t vector = kXhciMsiVectorBase + hc.idx;
@@ -2030,6 +2142,54 @@ bool start_interrupts(uint64_t rp1_bar1, bool use_level, unsigned fdt_usb_mask) 
 /* Sleeps until any xHCI controller interrupts, a HID output report is queued, or `us` elapses.
  * Returns true if the wait timed out. */
 bool wait_for_xhci_interrupt(uint64_t us) noexcept {
+#ifdef MALUM_XHCI_VL805
+    /* No lock may be taken between assert_wait and thread_block: a transfer on the VL805 holds the controller's lock
+     * while it sleeps in wait_event_type, and blocking on it with a wait asserted panics ("thread already waiting").
+     * So the interrupter is armed under the lock first, and after assert_wait the ring is only looked at. */
+    bool wake_now = has_pending_hid_output();
+    for (uint32_t c = 0u; c < kNumControllers; ++c) {
+        XhciController &hc = g_usb->hc[c];
+        if (!hc.online || !hc.irq_enabled) continue;
+        platform::ScopedIoLock guard(hc.lock);
+        if (!hc.online) {
+            wake_now = true;
+            continue;
+        }
+        flush_erdp(hc);
+        const uint32_t sts = op_rd32(hc, kOpUsbSts);
+        if ((sts & kOpUsbStsEint) != 0u) op_wr32(hc, kOpUsbSts, kOpUsbStsEint);
+        ir_wr32(hc, kIrIman, kIrImanIp | kIrImanIe);
+        (void)ir_rd32(hc, kIrIman);
+        if (has_pending_event(hc) || __atomic_load_n(&hc.irq_pending, __ATOMIC_ACQUIRE) != 0u) wake_now = true;
+    }
+    bool timed_out = false;
+    if (!wake_now) {
+        uint64_t at = 0u, delta = 0u;
+        kpi_clock_get_uptime(&at);
+        kpi_nanoseconds_to_absolutetime(us * 1000ULL, &delta);
+        if (kpi_assert_wait_deadline(&g_usb->irq_wake, kThreadUnint, at + delta) == kThreadWaiting) {
+            bool late = has_pending_hid_output();
+            for (uint32_t c = 0u; c < kNumControllers; ++c) {
+                const XhciController &hc = g_usb->hc[c];
+                if (hc.online && (has_pending_event(hc) || __atomic_load_n(&hc.irq_pending, __ATOMIC_ACQUIRE) != 0u))
+                    late = true;
+            }
+            if (late) (void)kpi_thread_wakeup_prim(&g_usb->irq_wake, true, kThreadAwakened);
+            timed_out = kpi_thread_block(nullptr) == kThreadTimedOut;
+        }
+    }
+    for (uint32_t c = 0u; c < kNumControllers; ++c) {
+        XhciController &hc = g_usb->hc[c];
+        if (!hc.online || !hc.irq_enabled) continue;
+        platform::ScopedIoLock guard(hc.lock);
+        if (hc.online) {
+            ir_wr32(hc, kIrIman, kIrImanIp);
+            (void)ir_rd32(hc, kIrIman);
+        }
+    }
+    g_usb->irq_wakeups++;
+    return timed_out;
+#else
     uint64_t at = 0u, delta = 0u;
     kpi_clock_get_uptime(&at);
     kpi_nanoseconds_to_absolutetime(us * 1000ULL, &delta);
@@ -2066,6 +2226,7 @@ bool wait_for_xhci_interrupt(uint64_t us) noexcept {
     }
     g_usb->irq_wakeups++;
     return timed_out;
+#endif
 }
 
 void xhci_worker_thread(void *) {
@@ -2076,7 +2237,15 @@ void xhci_worker_thread(void *) {
     kpi_PE_parse_boot_argn("malum_xhci_irq_level", &irq_level_arg, sizeof(irq_level_arg));
     const bool use_level = irq_level_arg != 0u;
     const uint64_t rp1_bar1 = g_usb->rp1_bar1_pa;
+#ifdef MALUM_XHCI_VL805
+    /* The VL805's INTA is wired on every Pi 4 (no firmware-FDT gate). Off by default, as on the Pi 5: measured on the
+     * 8 GB board (raw reads of a SATA SSD), polling was faster at every size (221/166/27.5 MB/s at 1 MiB/64 KiB/4 KiB
+     * against 208/130/22); interrupts only saved CPU on large reads (0.58 s against 0.84 s for 512 MiB).
+     * malum_xhci_irq=1 turns them on. */
+    const unsigned fdt_usb_mask = 1u;
+#else
     const unsigned fdt_usb_mask = bootdev::usb_interrupts();
+#endif
 
     /* Start in polling mode: /arm-io/rp1-msi's driver attaches a few seconds into boot. */
     uint32_t tries = (irq_arg != 0u && fdt_usb_mask != 0u) ? 5u : 0u;

@@ -18,13 +18,15 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO / "core/kernel"))
-from appledt import DeviceTree  # noqa: E402
+from appledt import DeviceTree, Property  # noqa: E402
 from nvram import NVRAMBootSpec, empty_bank  # noqa: E402
 
 ARM_IO = (0xFC00_0000, 0x0400_0000)  # the peripherals, to 4 GiB
 UART0 = (0xFE20_1000, 0x1000)  # PL011, on GPIO 14/15 with dtoverlay=disable-bt
 GICD = (0xFF84_1000, 0x1000)  # GIC-400 distributor
 GICC = (0xFF84_2000, 0x2000)  # GIC-400 CPU interface
+PCIE_RC = (0xFD50_0000, 0x1_0000)  # BCM2711 PCIe root complex; the VL805 USB 3 controller is behind it
+VL805_INTID = 32 + 143  # its INTA: GIC SPI 143, level (bcm2711.dtsi pcie0 interrupt-map)
 TIMER_HZ = 24_000_000  # the EL2 stub sets the local prescaler for it
 A72_HZ = 1_800_000_000  # only what the kernel is told; the firmware sets the clock
 CPUS = 4  # the EL2 stub starts CPUs 1-3 on PSCI CPU_ON (PI4_CPUS in build_pi4_el2.py must be as many)
@@ -135,6 +137,18 @@ def device_tree(stock: bytes, trustcache_bytes: int, ramdisk_bytes: int = 0, *, 
     dt.set(f"{io}/gic", "reg", struct.pack("<QQQQ", GICD[0] - ARM_IO[0], GICD[1], GICC[0] - ARM_IO[0], GICC[1]))
     for name in NOT_THERE:
         _remove(dt, f"{io}/{name}")
+    # The VL805's interrupt, for drivers/rp1/xhci_rp1.cpp with MALUM_XHCI_VL805: interrupt 0 of this node, level (1),
+    # as the Pi 5's malum_pack.py describes its sources.
+    vl805 = f"{io}/vl805-xhci"
+    dt.nodes[vl805] = {
+        "name": Property("name", b"vl805-xhci\x00"),
+        "compatible": Property("compatible", b"malum,bcm2711-vl805\x00"),
+        "reg": Property("reg", struct.pack("<QQ", PCIE_RC[0] - ARM_IO[0], PCIE_RC[1])),
+        "interrupt-parent": Property("interrupt-parent", dt.get(f"{io}/gic", "AAPL,phandle")),
+        "interrupts": Property("interrupts", struct.pack("<II", VL805_INTID, 1)),
+    }
+    dt.children[vl805] = []
+    dt.children[io].append(vl805)
     _remove(dt, "/device-tree/port-virtual-1")
     blob = dt.serialize()
     if len(blob) > BA_PA - DT_PA:
