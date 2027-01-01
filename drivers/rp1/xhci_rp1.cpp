@@ -157,6 +157,7 @@ struct HidDeviceCtx {
     uint8_t fail_count; /* consecutive recoveries without a good report */
     bool needs_reset;
     bool got_report;
+    uint8_t next_buf; /* the next of kHidQueued report buffers to queue (VL805) */
     /* Kept so the watchdog can re-add a Disabled endpoint (Pectin hid_watchdog_locked). */
     uint8_t speed;
     uint8_t root_port; /* 1-based root hub port */
@@ -686,6 +687,19 @@ bool has_pending_event(const XhciController &hc) noexcept {
 }
 
 void arm_hid_intr_in(XhciController &hc, HidDeviceCtx &h) noexcept;
+void arm_hid_all(XhciController &hc, HidDeviceCtx &h) noexcept;
+
+#ifdef MALUM_XHCI_VL805
+/* Transfers queued per HID interrupt endpoint. With one, the endpoint is unserved from a report's completion until
+ * the worker queues the next transfer; under load that gap outlasts a key press, and the device, which only keeps its
+ * current state, never reports the press (typing in the 26B131 login window lost most keys on a Pi 4). Each queued
+ * transfer has its own 64-byte slot of report_buf from offset 64; the completed one is copied to offset 0, the bytes
+ * report_md gives macOS. */
+inline constexpr uint32_t kHidQueued = 8u;
+#else
+inline constexpr uint32_t kHidQueued = 1u;
+#endif
+inline constexpr uint32_t kHidSlotBytes = 64u;
 void reset_halted_ep_locked(XhciController &hc, uint8_t slot_id, uint8_t dci, uint64_t ring_pa, uint32_t enq,
                             uint8_t pcs) noexcept;
 
@@ -705,6 +719,24 @@ void log_hid_report(const XhciController &hc, const HidDeviceCtx &h, const Trb &
          cpu[2], cpu[3], cpu[4], cpu[5], cpu[6], cpu[7]);
 }
 
+/* Finds the buffer of the completed transfer through its TRB (still in the ring: at most kHidQueued are outstanding
+ * in 64 slots) and copies the report to offset 0, through the uncached alias the controller writes. */
+void take_hid_slot(HidDeviceCtx &h, const Trb &ev) noexcept {
+    const uint64_t trb_dma = ev.p0 | (static_cast<uint64_t>(ev.p1) << 32);
+    const uint64_t ring_dma = to_rp1_dma(h.ep_ring.pa);
+    if (trb_dma < ring_dma || trb_dma >= ring_dma + kRingTrbs * sizeof(Trb)) return;
+    const auto *ring = reinterpret_cast<const volatile Trb *>(h.ep_ring.nc_va);
+    const Trb &t = const_cast<const Trb &>(ring[(trb_dma - ring_dma) / sizeof(Trb)]);
+    const uint64_t buf = t.p0 | (static_cast<uint64_t>(t.p1) << 32);
+    const uint64_t base = to_rp1_dma(h.report_buf.pa);
+    if (buf < base + kHidSlotBytes || buf + kHidSlotBytes > base + 4096u) return;
+    auto *page = reinterpret_cast<volatile uint8_t *>(h.report_buf.nc_va);
+    const uint64_t off = buf - base;
+    __asm__ volatile("dsb ld" ::: "memory");
+    for (uint32_t i = 0; i < kHidSlotBytes; ++i) page[i] = page[off + i];
+    __asm__ volatile("dsb st" ::: "memory");
+}
+
 void dispatch_hid_xfer_event_locked(XhciController &hc, const Trb &ev) noexcept {
     const uint8_t slot_id = static_cast<uint8_t>((ev.ctrl >> 24) & 0xFFu);
     const uint8_t ep_id = static_cast<uint8_t>((ev.ctrl >> 16) & 0x1Fu);
@@ -715,6 +747,7 @@ void dispatch_hid_xfer_event_locked(XhciController &hc, const Trb &ev) noexcept 
             if (cc == usb::kCompSuccess || cc == usb::kCompShortPkt) {
                 h.fail_count = 0u;
                 ++h.reports;
+                if (kHidQueued > 1u) take_hid_slot(h, ev);
                 if (!h.got_report) {
                     h.got_report = true;
                     klog("[MALUM-USB] xHCI%u slot=%u ep=%u: first HID report\n", hc.idx, slot_id, ep_id);
@@ -793,7 +826,7 @@ void recover_hid_eps_locked(XhciController &hc) noexcept {
             (void)usb_control_xfer(hc, h.slot_id, 0x02u, 1u /* CLEAR_FEATURE */, 0u /* ENDPOINT_HALT */,
                                    h.ep_addr, 0u, nullptr, nullptr);
         }
-        arm_hid_intr_in(hc, h);
+        arm_hid_all(hc, h);
     }
 }
 
@@ -865,7 +898,7 @@ void hid_watchdog_locked(XhciController &hc) noexcept {
             if (readd_hid_ep_locked(hc, h) && h.active) {
                 /* The re-added endpoint starts at DATA0: bring the device side there too. */
                 (void)usb_control_xfer(hc, h.slot_id, 0x02u, 1u, 0u, h.ep_addr, 0u, nullptr, nullptr);
-                if (h.active) arm_hid_intr_in(hc, h);
+                if (h.active) arm_hid_all(hc, h);
             }
         }
         if (h.active && h.next_stat_us != 0u && now >= h.next_stat_us) {
@@ -1060,13 +1093,28 @@ bool usb_control_xfer(XhciController &hc, uint8_t slot_id, uint8_t bmReq, uint8_
     return true;
 }
 
-void arm_hid_intr_in(XhciController &hc, HidDeviceCtx &h) noexcept {
+void push_hid_td(HidDeviceCtx &h) noexcept {
     auto *ring = reinterpret_cast<Trb *>(h.ep_ring.nc_va);
-    const uint64_t buf_dma = to_rp1_dma(h.report_buf.pa);
+    uint64_t off = 0u;
+    if (kHidQueued > 1u) {
+        off = kHidSlotBytes * (1u + h.next_buf % kHidQueued);
+        h.next_buf = static_cast<uint8_t>((h.next_buf + 1u) % kHidQueued);
+    }
+    const uint64_t buf_dma = to_rp1_dma(h.report_buf.pa) + off;
     const uint32_t xfer_len = (h.ep_mps >= 4u && h.ep_mps <= 64u) ? h.ep_mps : 8u;
     ring_push(ring, to_rp1_dma(h.ep_ring.pa), h.tr_enq, h.tr_pcs,
               static_cast<uint32_t>(buf_dma & 0xFFFFFFFFULL), static_cast<uint32_t>(buf_dma >> 32), xfer_len,
               (kTrbNormal << 10) | (1u << 5) /* IOC */ | (1u << 2) /* ISP */);
+}
+
+void arm_hid_intr_in(XhciController &hc, HidDeviceCtx &h) noexcept {
+    push_hid_td(h);
+    ring_db(hc, h.slot_id, h.ep_dci);
+}
+
+/* A fresh or reset endpoint: queue all of its transfers. */
+void arm_hid_all(XhciController &hc, HidDeviceCtx &h) noexcept {
+    for (uint32_t i = 0; i < kHidQueued; ++i) push_hid_td(h);
     ring_db(hc, h.slot_id, h.ep_dci);
 }
 
@@ -1930,7 +1978,7 @@ void enumerate_device_locked(XhciController &hc, uint32_t port_idx, uint32_t spe
                                 h->tt_word = tt_word;
                                 h->next_stat_us = now_usec() + 5000000ULL;
                                 h->active = true;
-                                arm_hid_intr_in(hc, *h);
+                                arm_hid_all(hc, *h);
                             }
                         } else {
                             klog("[MALUM-USB] xHCI%u slot=%u if#%u: HID CONFIGURE_ENDPOINT failed cc=%u\n",
