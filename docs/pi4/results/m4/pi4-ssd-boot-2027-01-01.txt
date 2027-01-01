@@ -1,0 +1,49 @@
+# Raspberry Pi 4 (8 GB), 2027-01-01: macOS 27.2.1 starts from a 120 GB SATA SSD in a USB 3 enclosure (single user).
+# Excerpts of two serial logs: the kext's and APFS's lines of the boot, then the commands typed at the shell.
+[MALUM-BOOT] last reset: PM_RSTS=0x20 (from firmware) power_reset=0x0 (not given)
+[MALUM-BOOT] firmware booted from SD card (boot-mode 1), boot partition 1
+[MALUM-BOOT] the firmware always starts from the SD card here: any transport may hold root
+[MALUM-BOOT] startup partition recorded on the boot partition: PARTUUID=6F0810C0-2A79-4FD5-8A5D-7FEF2576CA05 -> root-matching installed (rd= is not used)
+[MALUM-USB] xHCI0 ONLINE! @ 0x600000000 DWC3=0x00000000 xHCI=0x0100 ports=5 slots=16 ctx=32B sp=31 conn=0x5
+[MALUM-PI4] USB 3 (VL805) driver started
+[MALUM-USB] xHCI0 port 1 speed=3 slot=1 VID:PID=2109:3431 class=9
+[MALUM-USB] xHCI0 port 3 speed=4 slot=2 VID:PID=174c:55aa class=0
+[MALUM-USB] xHCI0 slot=2 if#0 class=0x08(MassStorage) sub=0x06 proto=0x50
+[MALUM-USB] xHCI0 slot=2 if#0 class=0x08(MassStorage) sub=0x06 proto=0x62
+[MALUM-BOOT] USB disk 00SSD1 holds the recorded startup partition -> startup disk, published now
+Got boot device = IOService:/IOResources/MalumUSBStorage/IOBlockStorageDriver/CT120BX5 00SSD1 Media/IOGUIDPartitionScheme/Untitled 2@2
+BSD root: disk0s2, major 1, minor 2
+[MALUM-BOOT] BSD root disk0s2 is the recorded startup partition PARTUUID=6F0810C0-2A79-4FD5-8A5D-7FEF2576CA05
+apfs_log_op_with_proc:3290: disk2s1 mounting volume Macintosh HD, requested by: kernel_task (pid 0); parent: kernel_task (pid 0)
+apfs_log_op_with_proc:3290: disk2s1 mount-complete volume Macintosh HD, requested by: kernel_task (pid 0); parent: kernel_task (pid 0)
+load_init_program: attempting to load /sbin/launchd
+[MALUM-BOOT] /chosen boot-uuid=71901EB0-B76C-4630-AE21-B7FD8C4DF42D (startup volume group) set
+apfs_log_op_with_proc:3290: disk2s3 mounting volume Preboot, requested by: launchd (pid 1); parent: kernel_task (pid 0)
+apfs_log_op_with_proc:3290: disk2s3 mount-complete volume Preboot, requested by: launchd (pid 1); parent: kernel_task (pid 0)
+com.apple.xpc.launchd|1970-01-01 00:01:07.883686 (boot) <Notice>: Entering single-user mode.
+Root device is mounted read-only
+[MALUM-BOOT] startup Data volume NOT mounted after 60000 ms -> publishing the other disks
+
+# shell
+os-sh-3.2# df -h /
+n Filesystem      Size    Used   Avail Capacity iused ifree %iused  Mounted on
+k/dev/disk2s1    26Gi    13Gi   9.6Gi    58%    487k  101M    0%   /
+-sh-3.2# ls /System/Volumes
+pBaseSystem		FieldServiceRepair	Update
+Data			Hardware		VM
+rFieldService		Preboot			iSCPreboot
+FieldServiceDiagnostic	Recovery		xarts
+-sh-3.2# ls /private/preboot
+-sh-3.2# sysctl hw.ncpu hw.memsize kern.osversion kern.osproductversion
+hw.ncpu: 4
+hw.memsize: 3087007744
+kern.osversion: 26B131
+kern.osproductversion: 27.2.1
+-sh-3.2# sw_vers
+OProductName:		macOS
+ProductVersion:		27.2.1
+BuildVersion:		26B131
+-sh-3.2# diskutil list
+-sh-3.2# echo SSD_DONE
+SSD_DONE
+-sh-3.2# [PI4-EL2] irq 0x3000 intid 0x1b interrupted at 0xfffffe000a0a999c spsr 0x60000204
