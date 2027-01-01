@@ -15,6 +15,10 @@ sources = [
     "pi4_boot_device.cpp",
     "pi4_usb.cpp",
     "usb_storage_rp1.cpp",
+    "nvram_controller.cpp",
+    "nvram_persist.cpp",
+    "nvram_store.cpp",
+    "apple_block_raw.cpp",
     "osmetaclass_lock.cpp",
     "kext_runtime.cpp",
 ]

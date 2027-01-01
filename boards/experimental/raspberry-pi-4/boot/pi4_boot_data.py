@@ -98,8 +98,10 @@ def device_tree(stock: bytes, trustcache_bytes: int, ramdisk_bytes: int = 0, *, 
     for node, name in (("defaults", "has-xart"), ("defaults", "force-sep-nonce"), ("filesystems-props", "isc_size")):
         dt.nodes.get(f"/device-tree/{node}", {}).pop(name, None)
     bank = 0x4000
-    dt.put(chosen, "nvram-proxy-data",
-           empty_bank(NVRAMBootSpec(format="chrp-v2", bank_size=bank, bank_count=1, common_end=0x2000)))
+    nvram = empty_bank(NVRAMBootSpec(format="chrp-v2", bank_size=bank, bank_count=1, common_end=0x2000))
+    dt.put(chosen, "nvram-proxy-data", nvram)
+    # macOS removes nvram-proxy-data once it has read it; the kext's NVRAM controller starts from this copy.
+    dt.put(chosen, "malum-nvram-bank", nvram)
     for name, value in (("nvram-bank-size", bank), ("nvram-bank-count", 1), ("nvram-current-bank", 0),
                         ("nvram-total-size", bank)):
         dt.put(chosen, name, struct.pack("<I", value))
@@ -150,6 +152,9 @@ def device_tree(stock: bytes, trustcache_bytes: int, ramdisk_bytes: int = 0, *, 
     dt.children[vl805] = []
     dt.children[io].append(vl805)
     _remove(dt, "/device-tree/port-virtual-1")
+    # Apple Virtual Platform util storage, a VirtIO device the Pi doesn't have. With the node there DumpPanic asks for an
+    # NVMe panic-log service nobody publishes and aborts on every launch; the Pi 5's malum_pack.py drops it as well.
+    _remove(dt, "/device-tree/product/util")
     blob = dt.serialize()
     if len(blob) > BA_PA - DT_PA:
         raise LayoutError(f"the device tree has {len(blob)} bytes and would run into boot_args")

@@ -4,6 +4,7 @@
  * function in the place of bsd_init()'s call to IOFindBSDRoot(), and wants the other three names as well. As drivers/experimental/rk3588/rk3588_entry.cpp does. */
 
 #include "boot_device.hpp"
+#include "nvram_controller.hpp"
 #include "pi4_pcie.hpp"
 #include "trap_census.hpp"
 #include "usb_storage_rp1.hpp"
@@ -36,6 +37,9 @@ extern "C" int malum_pi5_before_find_bsd_root(char *name, unsigned int name_size
     }
     /* As the Pi 5's entry: the startup partition from root=PARTUUID= first, then the disks' drivers. */
     malum::bootdev::init();
+    /* macOS publishes IONVRAM only once a controller registers; mobileactivationd aborts on every launch without it
+     * (docs/DAEMON-DIET.md). Variables persist in PI5NVRAM.BIN on the startup disk's BOOT partition, if it is there. */
+    malum::nvram::register_controller();
     if (malum::pi4::bring_up_usb3() != 0u) {
         const bool usb = malum::xhci::register_usb();
         kpi_IOLog(usb ? "[MALUM-PI4] USB 3 (VL805) driver started\n" : "[MALUM-PI4] USB 3 driver did not start\n");
@@ -45,6 +49,7 @@ extern "C" int malum_pi5_before_find_bsd_root(char *name, unsigned int name_size
     if (name && name_size) {
         root_id = malum::bootdev::root_resolved(name);
         if (status == 0) malum::bootdev::publish_boot_uuid(root_id);
+        if (status == 0) malum::nvram::root_device_resolved(name);
     }
     malum::bootdev::publish_other_disks(root_id, []() { malum::usb_stor::root_device_resolved(); });
     return status;
@@ -58,4 +63,7 @@ extern "C" int malum_hv_vmm_present_hook(void *oid, void *, int, void *request) 
     return kpi_sysctl_handle_int(oid, &present, 0, request);
 }
 
-extern "C" void malum_halt_hook(uint32_t) {}
+/* Halt and restart, with every file system unmounted: the NVRAM bank's last write. */
+extern "C" void malum_halt_hook(uint32_t) {
+    malum::nvram::quiesce();
+}
