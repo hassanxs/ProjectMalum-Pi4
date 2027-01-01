@@ -187,6 +187,8 @@ struct HubState {
     uint8_t silent;    /* scans in a row it did not answer */
     uint8_t up[16];    /* by port number: reset, enabled and handed to enumeration */
     uint8_t tries[16]; /* resets that left the port disabled since the last connect */
+    uint32_t route;    /* the hub's own route string (0 on a root port) */
+    uint8_t depth;     /* hubs from the root port to it, itself included: 1 on a root port (0 reads as 1) */
 };
 
 struct XhciController {
@@ -1256,12 +1258,20 @@ void configure_and_scan_hub_locked(XhciController &hc, uint8_t hub_slot, uint32_
     }
     udelay(pwr_ms * 1000u);
 
-    if (parent_route != 0u) {
-        klog("[MALUM-USB] Hub xHCI%u slot=%u: behind another hub, its %u port(s) are not used\n", hc.idx,
-             hub_slot, nports);
+    /* A hub behind hubs: its route string has one nibble per hub before it. USB allows five tiers of hubs; the
+     * Raspberry Pi 4's black sockets are already behind one (the VL805's VIA hub), and the Raspberry Pi keyboard
+     * has its own, so its keys are two hubs deep. */
+    uint8_t depth = 1u;
+    for (uint32_t r = parent_route & 0xFFFFFu; r != 0u; r >>= 4)
+        ++depth;
+    if (depth > 5u) {
+        klog("[MALUM-USB] Hub xHCI%u slot=%u: tier %u, past USB's five, its %u port(s) are not used\n", hc.idx,
+             hub_slot, depth, nports);
         return;
     }
     hc.hub[hub_slot] = {};
+    hc.hub[hub_slot].route = parent_route & 0xFFFFFu;
+    hc.hub[hub_slot].depth = depth;
     hc.hub[hub_slot].ports = nports;
     hc.hub[hub_slot].speed = static_cast<uint8_t>(speed);
     hc.hub[hub_slot].root_port = static_cast<uint8_t>(root_port_idx);
@@ -1365,7 +1375,10 @@ bool enumerate_hub_port_locked(XhciController &hc, uint8_t hub_slot, uint8_t por
     } else if (st & usb::kHubPortStatHighSpeed) {
         dev_speed = 3u; /* High Speed */
     }
-    enumerate_device_locked(hc, hub.root_port, dev_speed, port, hub_slot, port);
+    /* The device's route string: the hub's, with this port in the next nibble. */
+    const uint32_t shift = hub.depth > 1u ? 4u * (hub.depth - 1u) : 0u;
+    const uint32_t route = (hub.route | (static_cast<uint32_t>(port) << shift)) & 0xFFFFFu;
+    enumerate_device_locked(hc, hub.root_port, dev_speed, route, hub_slot, port);
     return true;
 }
 
