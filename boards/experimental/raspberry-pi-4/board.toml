@@ -18,6 +18,7 @@ sources = [
     "pi4_accel.cpp",
     "pi4_iomfb.cpp",
     "pi4_timesync.cpp",
+    "pi4_rtc.cpp",
     "pi4_boot_device.cpp",
     "pi4_usb.cpp",
     "usb_storage_rp1.cpp",

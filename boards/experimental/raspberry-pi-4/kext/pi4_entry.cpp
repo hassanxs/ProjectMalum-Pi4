@@ -7,6 +7,7 @@
 #include "nvram_controller.hpp"
 #include "pi4_accel.hpp"
 #include "eth_rp1_macb.hpp"
+#include "../../../../drivers/experimental/rk3588/rtc_boot.hpp"
 #include "pi4_display.hpp"
 #include "pi4_fb.hpp"
 #include "pi4_pcie.hpp"
@@ -44,6 +45,7 @@ extern "C" int malum_pi5_before_find_bsd_root(char *name, unsigned int name_size
     /* macOS publishes IONVRAM only once a controller registers; mobileactivationd aborts on every launch without it
      * (docs/DAEMON-DIET.md). Variables persist in PI5NVRAM.BIN on the startup disk's BOOT partition, if it is there. */
     malum::nvram::register_controller();
+    (void)malum::rtc::start_clock(); /* the time Pi OS passed on the kernel line (pi4_rtc.cpp) */
     if (malum::pi4::bring_up_usb3() != 0u) {
         const bool usb = malum::xhci::register_usb();
         kpi_IOLog(usb ? "[MALUM-PI4] USB 3 (VL805) driver started\n" : "[MALUM-PI4] USB 3 driver did not start\n");

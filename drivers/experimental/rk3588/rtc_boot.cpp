@@ -6,6 +6,10 @@
 #include "platform_helpers.hpp"
 #include "vma2_kpi.hpp"
 
+#ifndef MALUM_RTC_SOURCE
+#define MALUM_RTC_SOURCE "the HYM8563 chip"
+#endif
+
 namespace malum::rtc {
 
 namespace {
@@ -203,9 +207,9 @@ bool start_clock() noexcept {
     kpi_IOService_publishResource("IORTC", reinterpret_cast<OSObject *>(svc));
     if (start.from == StartTime::From::Chip) {
         kpi_clock_initialize_calendar();
-        klog("[MALUM-RTC] clock starts at %u from the HYM8563 chip\n", start.epoch);
+        klog("[MALUM-RTC] clock starts at %u from " MALUM_RTC_SOURCE "\n", start.epoch);
     } else {
-        klog("[MALUM-RTC] HYM8563 has no valid date; clock stays unset until macOS sets the time\n");
+        klog("[MALUM-RTC] no valid date from " MALUM_RTC_SOURCE "; clock stays unset until macOS sets the time\n");
     }
     return true;
 }
