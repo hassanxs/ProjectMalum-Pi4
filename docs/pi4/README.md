@@ -1,10 +1,32 @@
 # ProjectMalum on the Raspberry Pi 4: work in progress
 
-> **Work in progress. Not usable yet.** This is an experimental port of [ProjectMalum](https://github.com/Cam396/ProjectMalum)
-> to the Raspberry Pi 4 (BCM2711, 4 × Cortex-A72). Apple's kernel boots on the board, and from Apple's RAM disk to a root
-> shell on the serial console; there is no disk, network or desktop yet. Nothing here has been offered to upstream yet; it will go there as small pull requests once it works.
+> **Work in progress.** This is an experimental port of [ProjectMalum](https://github.com/Cam396/ProjectMalum)
+> to the Raspberry Pi 4 (BCM2711, 4 × Cortex-A72). **macOS 27.2.1 boots on the board from a USB SSD to the desktop**
+> (2 January 2027), slowly and without network. Nothing here has been offered to upstream yet; it will go there as small
+> pull requests.
 
-## Where it stands (2027-01-01)
+## The desktop (2027-01-02)
+
+![macOS 27.2.1 desktop on a Raspberry Pi 4: Golden Gate wallpaper, menu bar and Dock](desktop-2027-01-02.jpg)
+
+On a Raspberry Pi 4 Model B 8 GB with a 120 GB SSD on USB 3 and a 1080p monitor: the Apple logo and progress bar,
+automatic login, then the desktop with the wallpaper, menu bar and Dock. Finder opens and browses, the Applications
+launcher finds apps, right-click menus and tooltips work, typing and clicks arrive, the clock shows the date, and
+Shut Down from the Apple menu unmounts everything and stops the board. What it took on top of the RAM-disk shell:
+
+| | |
+|---|---|
+| USB 3 (VL805 behind the BCM2711's PCIe) | The Pi 5's xHCI driver with a VL805 variant: USB disks, nested hubs, HID keyboards and mice |
+| Screen | The VideoCore firmware's framebuffer (mailbox), 1920×1080; the RK3588 boards' IOMobileFramebuffer service, converting WindowServer's half-float frames on the CPU; software pointer |
+| Metal | Pumila's CPU Metal plug-in, behind an IOAccelerator service; WindowServer needs a Metal device |
+| WindowServer's start | Waited forever on the TimeSync daemon, which needs an Ethernet interface: the Pi 5's stand-in interface is registered |
+| Keyboard and mouse | Eight queued transfers per HID endpoint, so key presses and clicks aren't lost while the system is busy |
+| Clock | No clock chip: Pi OS passes the time on the kernel line when it starts macOS (`boot/boot-macos.sh`) |
+
+Not yet: speed (about 0.18 s to convert each full frame; background services left on), network (Wi-Fi and Ethernet),
+About This Mac, the picture fitting the screen edge to edge, and the setup-assistant skip inside the installer.
+
+## Before the desktop (2027-01-01)
 
 | | |
 |---|---|
@@ -14,7 +36,8 @@
 | The kernel's LSE atomics and crypto at EL1 | Emulated (`core/kernel/v8_0_*`), checked against the real instructions under qemu-aarch64 |
 | Apple's kernel | **Boots to "Waiting on IOMedia" on the real Pi 4** (3 of 3 starts) and in QEMU `raspi4b`: IOKit, BSD, APFS, networking. No disk yet |
 | Apple's RAM disk | **Root shell on the real Pi 4, all 4 cores**: `hw.ncpu` 4, `hw.pagesize` 16384; stress run (1,000 fork/exec, parallel 128-512 MiB checksums) clean |
-| Storage, USB, network, display | Not started |
+| Storage, USB, display | Done on 2027-01-01/02: see above |
+| Network | Not started |
 
 The details, the decisions and every measurement are in [PORTING-PLAN.md](PORTING-PLAN.md); the code is in
 [`boards/experimental/raspberry-pi-4/`](../../boards/experimental/raspberry-pi-4/README.md).

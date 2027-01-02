@@ -1,7 +1,8 @@
 # Raspberry Pi 4
 
-Experimental. Apple's macOS 27.2.1 kernel boots on the board under our EL2 stub to "Waiting on <IOMedia
-Apple_HFS>", waiting for a boot disk (3 of 3 starts, 2027-01-01); there is no disk, shell or desktop yet. Board test
+Experimental. macOS 27.2.1 boots on the board under our EL2 stub from a USB SSD to the desktop (2027-01-02):
+Finder, USB keyboard and mouse, a CPU-drawn 1080p screen through the firmware's framebuffer; slow, no network yet
+(status: [docs/pi4](../../../docs/pi4/README.md)). Board test
 runs: build the stub with `PI4_RUN_SECONDS=120 python3 boot/build_pi4_el2.py`, so the board restarts into its normal
 system by itself. The plan is in the fork's `PI4-PORTING-PLAN.md`; the parts the Pi 4 shares with the Pi 5's
 GIC-400 and watchdog come from the Pi 5's code.

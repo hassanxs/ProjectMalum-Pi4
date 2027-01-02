@@ -1,8 +1,10 @@
 > [!WARNING]
-> **Unofficial work-in-progress fork for the Raspberry Pi 4. Not usable yet.**
-> This branch ports [ProjectMalum](https://github.com/Cam396/ProjectMalum) to the Raspberry Pi 4. Apple's kernel boots
-> on the board, and from Apple's RAM disk to a root shell on the serial console; no disk, network or desktop yet. For the working Raspberry Pi 5 project, use the
-> [official repository](https://github.com/Cam396/ProjectMalum). Status and plan: [docs/pi4](docs/pi4/README.md).
+> **Unofficial work-in-progress fork for the Raspberry Pi 4.**
+> This branch ports [ProjectMalum](https://github.com/Cam396/ProjectMalum) to the Raspberry Pi 4. **As of 2 January 2027,
+> macOS 27.2.1 boots on a Raspberry Pi 4 (8 GB) from a USB SSD to the full desktop**: wallpaper, menu bar, Dock and
+> Finder, with a USB keyboard and mouse. It is slow (no GPU: every frame is drawn and copied by the CPU) and has no
+> network yet. For the working Raspberry Pi 5 project, use the [official repository](https://github.com/Cam396/ProjectMalum).
+> Status, photo and plan: [docs/pi4](docs/pi4/README.md).
 
 <h1 align="center">
   <a href="docs/assets/logo/malum-light.svg#gh-light-mode-only"><img src="docs/assets/logo/malum-light.svg" alt="Malum" width="350"></a>
